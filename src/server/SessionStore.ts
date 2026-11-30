@@ -5,7 +5,7 @@ import { InvalidRequestError, SessionError } from '../protocol/Errors.js'
 
 const Count = z.number().check(z.int(), z.minimum(0), z.maximum(Number.MAX_SAFE_INTEGER))
 const RequestRecordSchema = z.object({
-  id: P.Bytes32Schema, cost: P.Uint128Schema, createdAt: Count, previous: z.optional(P.Bytes32Schema),
+  id: P.Bytes32Schema, alias: z.optional(P.Bytes32Schema), cost: P.Uint128Schema, createdAt: Count, previous: z.optional(P.Bytes32Schema),
 })
 export type RequestRecord = z.infer<typeof RequestRecordSchema>
 const OperationSchema = z.object({
@@ -16,10 +16,11 @@ export type SessionOperation = z.infer<typeof OperationSchema>
 const StateSchema = z.object({
   version: z.literal(2), binding: z.string(), acceptedCumulative: P.Uint128Schema, spent: P.Uint128Schema,
   settledOnChain: P.Uint128Schema, deposit: P.Uint128Schema, signature: P.ContractSignatureSchema,
+  lastTopUp: z.optional(P.Bytes32Schema), rate: z.optional(z.object({ second: Count, count: Count })), lastActivity: z.optional(Count), streamId: z.optional(z.string()),
   closed: z.boolean(), closing: z.boolean(), closedAt: z.optional(Count), txHash: z.optional(P.Bytes32Schema),
   requestCount: Count, requestHead: z.optional(P.Bytes32Schema), pendingRequest: z.optional(RequestRecordSchema),
   operation: z.optional(OperationSchema),
-  pruning: z.optional(z.object({ id: P.Bytes32Schema, previous: z.optional(P.Bytes32Schema) })),
+  pruning: z.optional(z.object({ id: P.Bytes32Schema, alias: z.optional(P.Bytes32Schema), previous: z.optional(P.Bytes32Schema) })),
 })
 export type SessionState = z.infer<typeof StateSchema>
 const LegacySchema = z.object({
@@ -108,6 +109,7 @@ export class SessionRepository {
     if (!state?.pendingRequest) return
     const pending = state.pendingRequest
     await this.writeRequest(id, pending)
+    if (pending.alias) await this.writeRequest(id, { ...pending, id: pending.alias })
     await this.update(id, current => {
       if (!current || current.pendingRequest?.id !== pending.id) return { op: 'noop', result: undefined }
       const { pendingRequest: _pending, ...next } = current
@@ -115,17 +117,20 @@ export class SessionRepository {
     })
   }
 
-  async consume(id: Hex, binding: string, cost: bigint, deposit: string, key?: string, rejectReplay = false): Promise<SessionState> {
+  async consume(id: Hex, binding: string, cost: bigint, deposit: string, key?: string, rejectReplay = false,
+    operationKey?: string, applyVoucher?: (current: SessionState | null) => SessionState, streamId?: string): Promise<SessionState> {
     if (key !== undefined && (key.length === 0 || key.length > 1024)) throw new InvalidRequestError('Idempotency key must contain 1 to 1024 characters.')
     P.Uint128Schema.parse(cost.toString())
     const requestId = key === undefined ? undefined : keccak256(toBytes(key))
+    const alias = operationKey === undefined ? undefined : keccak256(toBytes(operationKey))
     for (;;) {
       await this.flushRequest(id)
       const snapshot = await this.read(id)
-      if (!snapshot || snapshot.closed || snapshot.closing) throw new SessionError('channel-finalized', 410, 'Channel unavailable.')
-      if (snapshot.binding !== binding) throw new InvalidRequestError('Session terms changed.')
-      if (requestId) {
-        const raw = await this.store.get(this.requestKey(id, requestId))
+      if ((!snapshot && !applyVoucher) || snapshot?.closed || snapshot?.closing) throw new SessionError('channel-finalized', 410, 'Channel unavailable.')
+      if (snapshot && snapshot.binding !== binding) throw new InvalidRequestError('Session terms changed.')
+      for (const marker of [requestId, alias]) {
+        if (!marker) continue
+        const raw = await this.store.get(this.requestKey(id, marker))
         if (raw !== null) {
           if (RequestRecordSchema.parse(raw).cost !== cost.toString()) throw new InvalidRequestError('Idempotency key reused with different cost.')
           if (rejectReplay) throw new SessionError('request-replayed', 409, 'This signed request has already been consumed.')
@@ -136,25 +141,27 @@ export class SessionRepository {
           })
         }
       }
-      const result = await this.update(id, current => {
+      const result = await this.update<SessionState | 'insufficient' | null>(id, saved => {
+        if (saved?.pendingRequest || saved?.requestCount !== snapshot?.requestCount) return { op: 'noop', result: null }
+        const current = applyVoucher ? applyVoucher(saved) : saved
         if (!current || current.closed || current.closing) throw new SessionError('channel-finalized', 410, 'Channel unavailable.')
+        if (streamId && current.streamId !== streamId) throw new SessionError('stream-replaced', 409, 'Another stream is active.')
         if (current.binding !== binding) throw new InvalidRequestError('Session terms changed.')
-        // A different request may have been committed after our marker read.
-        if (current.pendingRequest || current.requestCount !== snapshot.requestCount) return { op: 'noop', result: null }
         if (requestId && current.requestCount >= this.maxRequests) throw new SessionError('request-history-full', 409, 'Request history limit reached; close this channel before opening another.')
         const available = (BigInt(current.acceptedCumulative) < BigInt(deposit) ? BigInt(current.acceptedCumulative) : BigInt(deposit)) - BigInt(current.spent)
-        if (available < cost) throw new SessionError('insufficient-balance', 402, 'Need a higher cumulative voucher.')
+        if (available < cost) return { op: 'set', value: current, result: 'insufficient' }
         const pending: RequestRecord | undefined = requestId ? {
-          id: requestId, cost: cost.toString(), createdAt: Date.now(),
+          id: requestId, ...(alias ? { alias } : {}), cost: cost.toString(), createdAt: Date.now(),
           ...(current.requestHead ? { previous: current.requestHead } : {}),
         } : undefined
         const next: SessionState = {
-          ...current, spent: (BigInt(current.spent) + cost).toString(),
+          ...current, lastActivity: Date.now(), spent: (BigInt(current.spent) + cost).toString(),
           ...(pending ? { requestCount: current.requestCount + 1, requestHead: pending.id, pendingRequest: pending } : {}),
         }
         return { op: 'set', value: next, result: next }
       })
       if (!result) continue
+      if (result === 'insufficient') throw new SessionError('insufficient-balance', 402, 'Need a higher cumulative voucher.')
       await this.flushRequest(id)
       const { pendingRequest: _pending, ...committed } = result
       return committed
@@ -184,11 +191,12 @@ export class SessionRepository {
           if (!current) throw new Errors.InternalPaymentError()
           if (current.pruning) return { op: 'noop', result: current.pruning }
           if (current.requestHead !== record.id) return { op: 'noop', result: undefined }
-          const value = { id: record.id, ...(record.previous ? { previous: record.previous } : {}) }
+          const value = { id: record.id, ...(record.alias ? { alias: record.alias } : {}), ...(record.previous ? { previous: record.previous } : {}) }
           return { op: 'set', value: { ...current, pruning: value }, result: value }
         })
         if (!pending) continue
       }
+      if (pending.alias) await this.store.delete(this.requestKey(id, pending.alias))
       await this.store.delete(this.requestKey(id, pending.id))
       const deleted = pending
       removed += await this.update(id, current => {

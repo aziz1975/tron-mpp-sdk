@@ -14,7 +14,7 @@ export type SubmissionHooks = {
   /** Persist the hash before waiting for confirmation. */
   onSubmitted?: (hash: Hex) => void | Promise<void>
 }
-export type ConfiguredSessionOptions = SessionWalletOptions & { currency: string; permit2Contract: string }
+export type ConfiguredSessionOptions = SessionWalletOptions & { currency: string; permit2Contract?: string }
 const views = parseAbi([
   'function PERMIT2() view returns (address)', 'function allowedTokens(address) view returns (bool)',
   'function domainSeparator() view returns (bytes32)', 'function DOMAIN_SEPARATOR() view returns (bytes32)',
@@ -25,7 +25,9 @@ const views = parseAbi([
 export function createConfiguredSession(transport: TronTransport, options: ConfiguredSessionOptions) {
   const chainId = P.ChainIdSchema.parse(transport.chainId)
   const escrow = getSessionEscrowAddress(chainId)
-  const currency = P.TokenAddressSchema.parse(options.currency), permit2 = P.normalizeAddress(options.permit2Contract)
+  const currency = P.TokenAddressSchema.parse(options.currency)
+  const deployment = options.permit2Contract ?? P.permit2Deployments[chainId]
+  const permit2 = deployment ? P.TokenAddressSchema.parse(deployment) : undefined
   const adapter = createSessionAdapter(transport, escrow, options)
   let wallet: ReturnType<typeof createSessionWallet> | undefined
   const getWallet = () => wallet ??= createSessionWallet(transport, escrow, options)
@@ -58,7 +60,7 @@ export function createConfiguredSession(transport: TronTransport, options: Confi
       }
     },
     client(parameters: Omit<SessionParameters, 'chainIds' | 'currencies' | 'escrowContracts' | 'wallet'>): ReturnType<typeof clientSession> {
-      return clientSession({ ...parameters, chainIds: [chainId], currencies: [currency], escrowContracts: [escrow], wallet: getWallet() })
+      return clientSession({ ...parameters, ...(permit2 ? { permit2Contract: permit2 } : {}), chainIds: [chainId], currencies: [currency], escrowContracts: [escrow], wallet: getWallet() })
     },
     computeChannelId(p: { payer: string; payee: string; salt: Hex; authorizedSigner?: string }) {
       return P.computeChannelId({ ...p, token: currency, chainId, escrowContract: escrow })
@@ -72,29 +74,31 @@ export function createConfiguredSession(transport: TronTransport, options: Confi
         const payeeSignature = await sign(P.payeeAuthorizationTypedData({ action, chainId, escrowContract: escrow, channelId, cumulativeAmount, nonce, deadline }))
         return relay({ action, channelId, cumulativeAmount, nonce, deadline, voucherSignature, payeeSignature })
       }
-      return { ...adapter, settle: (id, amount, signature) => settle('settle', id, amount, signature), close: (id, amount, signature) => settle('close', id, amount, signature) }
+      const { settlementAccount: _directPayee, ...relayed } = adapter
+      return { ...relayed, settle: (id, amount, signature) => settle('settle', id, amount, signature), close: (id, amount, signature) => settle('close', id, amount, signature) }
     },
     async inspect() {
       const [configured, allowed, gracePeriod, domain, permitDomain] = await Promise.all([
         transport.call(escrow, encodeFunctionData({ abi: views, functionName: 'PERMIT2' })),
         transport.call(escrow, encodeFunctionData({ abi: views, functionName: 'allowedTokens', args: [currency] })),
         adapter.gracePeriod(), transport.call(escrow, encodeFunctionData({ abi: views, functionName: 'domainSeparator' })),
-        transport.call(permit2, encodeFunctionData({ abi: views, functionName: 'DOMAIN_SEPARATOR' })),
+        permit2 ? transport.call(permit2, encodeFunctionData({ abi: views, functionName: 'DOMAIN_SEPARATOR' })) : undefined,
       ])
-      if (!P.isSameAddress(decodeAbiParameters([{ type: 'address' }], configured)[0], permit2)) throw new Error('Escrow PERMIT2() does not match the configured Permit2 contract.')
+      if (permit2 && !P.isSameAddress(decodeAbiParameters([{ type: 'address' }], configured)[0], permit2)) throw new Error('Escrow PERMIT2() does not match the configured Permit2 contract.')
       if (!decodeAbiParameters([{ type: 'bool' }], allowed)[0]) throw new Error('The escrow does not allow the configured currency.')
       if (!Number.isSafeInteger(gracePeriod) || gracePeriod < 900) throw new Error('Escrow close grace period must be at least 900 seconds.')
       const domainHash = (name: string, version?: string) => keccak256(encodeAbiParameters(
         version ? [{ type: 'bytes32' }, { type: 'bytes32' }, { type: 'bytes32' }, { type: 'uint256' }, { type: 'address' }] : [{ type: 'bytes32' }, { type: 'bytes32' }, { type: 'uint256' }, { type: 'address' }],
-        version ? [keccak256(toBytes('EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)')), keccak256(toBytes(name)), keccak256(toBytes(version)), BigInt(chainId), escrow] : [keccak256(toBytes('EIP712Domain(string name,uint256 chainId,address verifyingContract)')), keccak256(toBytes(name)), BigInt(chainId), permit2],
+        version ? [keccak256(toBytes('EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)')), keccak256(toBytes(name)), keccak256(toBytes(version)), BigInt(chainId), escrow] : [keccak256(toBytes('EIP712Domain(string name,uint256 chainId,address verifyingContract)')), keccak256(toBytes(name)), BigInt(chainId), permit2!],
       ))
-      if (domain !== domainHash('EVM Payment Channel', '1') || permitDomain !== domainHash('Permit2')) throw new Error('Deployed signing domains do not match the configured network.')
+      if (domain !== domainHash('EVM Payment Channel', '1') || (permit2 && permitDomain !== domainHash('Permit2'))) throw new Error('Deployed signing domains do not match the configured network.')
       return { escrow, permit2, gracePeriod }
     },
     force(action: 'requestClose' | 'withdraw', channelId: Hex, hooks?: SubmissionHooks) {
       return submit(escrow, encodeFunctionData({ abi: escrowAbi, functionName: action, args: [channelId] }), hooks)
     },
     approve(amount: string, hooks?: SubmissionHooks) {
+      if (!permit2) throw new Error('No Permit2 deployment configured for this network.')
       return submit(currency, encodeFunctionData({ abi: views, functionName: 'approve', args: [permit2, BigInt(P.Uint128Schema.parse(amount))] }), hooks)
     },
   }

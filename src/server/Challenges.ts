@@ -32,12 +32,13 @@ async function remember(store: Store.AtomicStore, challenge: Challenge.Challenge
 }
 
 /** Persist the exact issued auth-params before exposing an HTTP challenge. */
-export function challengeTransport(store: Store.AtomicStore, limit = defaultLimit): Transport.Http {
+export function challengeTransport(store: Store.AtomicStore, limit = defaultLimit, available?: () => Promise<boolean>): Transport.Http {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('maxIssuedChallengesPerBucket must be a positive safe integer.')
   const http = Transport.http()
   return {
     ...http,
     async respondChallenge(options) {
+      if (!options.error && available && !await available()) return Response.json({ error: 'Payment resources unavailable.' }, { status: 503, headers: { 'Retry-After': '60' } })
       const expires = Date.parse(options.challenge.expires ?? '')
       if (!Number.isFinite(expires) || expires <= Date.now()) return Response.json({ error: 'A finite future challenge expiry is required.' }, { status: 500 })
       if (!await remember(store, options.challenge, limit)) return Response.json({ error: 'Challenge capacity reached; retry later.' }, { status: 503 })
@@ -50,6 +51,17 @@ export function challengeTransport(store: Store.AtomicStore, limit = defaultLimi
       return http.respondChallenge({ ...options, error })
     },
   }
+}
+/** Verify the exact wire challenge on a non-mutating validation request. */
+export async function checkIssuedChallenge(store: Store.AtomicStore, challenge: Challenge.Challenge): Promise<void> {
+  const { key, digest } = location(challenge.id)
+  const serialized = Challenge.serialize(challenge)
+  const expiry = Date.parse(challenge.expires ?? '')
+  if (expiry > Date.now()) {
+    if (activeEntries(await store.get(key), Date.now())[digest]?.serialized === serialized) return
+    if (await store.get(`tron:issued:${challenge.id}`) === serialized) return
+  }
+  throw new Errors.InvalidChallengeError({ id: challenge.id, reason: 'Challenge unknown, expired, or auth-params differ' })
 }
 export async function assertIssuedChallenge(store: Store.AtomicStore, challenge: Challenge.Challenge, limit = defaultLimit): Promise<void> {
   const { key, digest } = location(challenge.id)

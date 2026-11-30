@@ -26,7 +26,7 @@ const source = P.formatSource(account.address, chainId)
 const sign: P.TypedSigner = data => account.signTypedData(data as TypedDataDefinition)
 function transport(): TronTransport {
   return { chainId, payer: account.address, call: vi.fn(async () => '0x' as Hex), send: vi.fn(async () => hash),
-    signTransaction: vi.fn(async () => '{}'), broadcast: vi.fn(async () => hash),
+    signTransaction: vi.fn(async () => '0xaabb'), broadcast: vi.fn(async () => hash),
     inspectTransaction: vi.fn(async () => ({ hash, from: account.address, to: token, data: '0x' as Hex })),
     info: vi.fn(async () => ({ id: hash.slice(2), blockNumber: 1, receipt: { result: 'SUCCESS' } })), blockNumber: async () => 1 }
 }
@@ -108,7 +108,7 @@ describe('client charge recovery', () => {
     challenge.request.methodDetails.credentialTypes = ['transaction']
     const client = clientCharge({ adapter: createChargeAdapter(t), chainIds: [chainId], currencies: [token], recipients: [recipient], maxAtomicAmount: '100' })
     const header = await client.createCredential({ challenge })
-    expect(Credential.deserialize(header).payload).toEqual({ type: 'transaction', signature: '{}' })
+    expect(Credential.deserialize(header).payload).toEqual({ type: 'transaction', signature: '0xaabb' })
     expect(t.send).not.toHaveBeenCalled()
     expect(t.info).not.toHaveBeenCalled()
   })
@@ -121,7 +121,7 @@ describe('prepaid session credit after settlement', () => {
       deposit: '3', settled: '0', closeRequestedAt: '0', finalized: false }
     const adapter: S.Adapter = { chainId, escrowContract: escrow, gracePeriod: async () => 900, channel: async () => ({ ...chain }),
       verifyTransaction: async () => {}, settle: async (_id, amount) => { chain.settled = amount; return { hash } }, close: async () => ({ hash }) }
-    const method = serverSession({ adapter, currency: token, recipient, store: Store.memory() })
+    const method = serverSession({ verifiedCurrencies: [token], adapter, currency: token, recipient, store: Store.memory() })
     const route = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', methods: [method] }).session({ amount: '1' })
     const initial = await route(new Request('https://api.test/session'))
     if (initial.status !== 402) throw new Error('Expected challenge')
@@ -256,13 +256,13 @@ describe('nonthrowing public schema validation', () => {
     expect(S.RequestSchema.safeParse({ amount: value, currency: token, recipient, methodDetails: { chainId, escrowContract: escrow } }).success).toBe(false)
     expect(S.PaymentPlanSchema.safeParse({ action: 'voucher', channelId: hash, cumulativeAmount: value }).success).toBe(false)
   })
-  it('preserves integer boundaries and positive charge amounts', () => {
+  it('preserves integer boundaries and zero charge amounts', () => {
     expect(P.Uint256Schema.safeParse(((1n << 256n) - 1n).toString()).success).toBe(true)
     expect(P.Uint256Schema.safeParse((1n << 256n).toString()).success).toBe(false)
     expect(P.Uint128Schema.safeParse(((1n << 128n) - 1n).toString()).success).toBe(true)
     expect(P.Uint128Schema.safeParse((1n << 128n).toString()).success).toBe(false)
     expect(P.Uint128Schema.safeParse('0').success).toBe(true)
-    expect(C.RequestSchema.safeParse({ ...chargeChallenge().request, amount: '0' }).success).toBe(false)
+    expect(C.RequestSchema.safeParse({ ...chargeChallenge().request, amount: '0' }).success).toBe(true)
   })
   it.each(['0x', `0x${'00'.repeat(65)}`, `0x${'ff'.repeat(65)}`, 'invalid', null])('rejects malformed or noncanonical signatures %s without throwing', signature => {
     expect(P.SignatureSchema.safeParse(signature).success).toBe(false)

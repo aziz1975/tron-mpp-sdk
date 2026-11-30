@@ -32,7 +32,7 @@ function fixture() {
     verifyTransaction: vi.fn(async () => {}), fund: vi.fn(async () => hash),
     close: vi.fn(async (_id, amount) => { chain.finalized = true; chain.settled = amount; return { hash } }), settle: vi.fn(async () => ({ hash })) }
   const store = Store.memory()
-  const parameters = { adapter, currency: token, recipient, credentialTypes: ['hash', 'permit2', 'authorization'] as const, permit2Contract: permit2, authorizationDomain: domain, store }
+  const parameters = { verifiedCurrencies: [token], adapter, currency: token, recipient, credentialTypes: ['hash', 'permit2', 'authorization'] as const, permit2Contract: permit2, authorizationDomain: domain, store }
   const manager = new SessionManager(parameters)
   const voucher = async (amount = '100'): Promise<Extract<S.Payload, { action: 'voucher' }>> => ({ action: 'voucher', channelId: id, cumulativeAmount: amount,
     signature: await sign(P.voucherTypedData({ chainId, escrowContract: escrow, channelId: id, cumulativeAmount: amount })) })
@@ -48,8 +48,8 @@ function transport(): TronTransport {
     info: async () => ({ blockNumber: 1, receipt: { result: 'SUCCESS' } }), blockNumber: async () => 1 }
 }
 function client(f: ReturnType<typeof fixture>, wallet: S.Wallet, plan: S.PaymentPlan, limit = '100') {
-  return clientSession({ chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
-    maxUnitAmount: '1', maxCumulativeAmount: limit, wallet, preparePayment: vi.fn(async () => plan) })
+  return clientSession({ permit2Contract: permit2, chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
+    maxDeposit: '300', maxUnitAmount: '1', maxCumulativeAmount: limit, wallet, preparePayment: vi.fn(async () => plan) })
 }
 async function funding(f: ReturnType<typeof fixture>, type: 'permit2' | 'authorization'): Promise<S.Funding> {
   f.request.methodDetails.feePayer = true
@@ -125,12 +125,12 @@ describe('cooperative close and streaming events', () => {
     await expect(f.manager.accept(f.request, { ...await f.voucher('105'), action: 'close' })).resolves.toMatchObject({ closed: true })
     expect(f.adapter.close).toHaveBeenCalledWith(id, '105', expect.anything())
   })
-  it('still rejects small ordinary voucher increments and underfunded close requests', async () => {
+  it('rejects small increments and closes using the saved higher voucher', async () => {
     const f = fixture(); await f.open()
     await expect(f.manager.accept(f.request, await f.voucher('105'))).rejects.toMatchObject({ code: 'delta-too-small' })
     await f.manager.consume(f.request, id, 50)
-    await expect(f.manager.accept(f.request, { ...await f.voucher('49'), action: 'close' })).rejects.toMatchObject({ code: 'insufficient-balance' })
-    expect(f.adapter.close).not.toHaveBeenCalled()
+    await expect(f.manager.accept(f.request, { ...await f.voucher('49'), action: 'close' })).resolves.toMatchObject({ closed: true })
+    expect(f.adapter.close).toHaveBeenCalledWith(id, '100', expect.any(String))
   })
   it('emits every required payment-need-voucher field and canonical channel IDs', () => {
     const event = needVoucherEvent({ channelId: `0x${id.slice(2).toUpperCase()}`, requiredCumulative: '101', acceptedCumulative: '100', deposit: '200' })
@@ -140,10 +140,31 @@ describe('cooperative close and streaming events', () => {
 })
 
 describe('session client policy before wallet execution', () => {
+  it('rejects an opening deposit above an independent cap before the wallet is invoked', async () => {
+    const f = fixture(), wallet = createSessionWallet(transport(), escrow)
+    const create = vi.spyOn(wallet, 'createPayload')
+    const method = clientSession({ chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient],
+      payer: account.address, wallet, maxUnitAmount: '1', maxCumulativeAmount: '100', maxDeposit: '50',
+      preparePayment: async () => ({ action: 'open', type: 'hash', deposit: '51', cumulativeAmount: '1' }) })
+    await expect(method.createCredential({ challenge: f.challenge() })).rejects.toThrow(/deposit limit/)
+    expect(create).not.toHaveBeenCalled()
+  })
+  it('generates an opening salt and reuses the prepared payment for an automatic retry', async () => {
+    const f = fixture(), t = transport(), wallet = createSessionWallet(t, escrow, { authorizationDomain: domain })
+    f.request.methodDetails = { ...f.request.methodDetails, feePayer: true, credentialTypes: ['permit2'], permit2Contract: permit2 }
+    const method = clientSession({ chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient],
+      payer: account.address, wallet, permit2Contract: permit2, maxUnitAmount: '1', maxCumulativeAmount: '200', receiptStore: Store.memory() })
+    const challenge = f.challenge()
+    const header = await method.createCredential({ challenge })
+    expect(Credential.deserialize(header).payload).toMatchObject({ action: 'open', type: 'permit2', cumulativeAmount: expect.any(String) })
+    expect(await method.createCredential({ challenge })).toBe(header)
+    expect(t.send).not.toHaveBeenCalled()
+    expect(t.signTypedData).toHaveBeenCalledTimes(3)
+  })
   it('rejects an untrusted payee before preparing or executing payment', async () => {
     const f = fixture(), t = transport(), wallet = createSessionWallet(t, escrow), preparePayment = vi.fn()
-    const method = clientSession({ chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
-      maxUnitAmount: '1', maxCumulativeAmount: '100', wallet, preparePayment })
+    const method = clientSession({ permit2Contract: permit2, chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
+      maxDeposit: '300', maxUnitAmount: '1', maxCumulativeAmount: '100', wallet, preparePayment })
     const challenge = f.challenge()
     challenge.request = { ...challenge.request, recipient: other.address }
     await expect(method.createCredential({ challenge })).rejects.toThrow(/recipient is not allowed/)
@@ -168,8 +189,8 @@ describe('session client policy before wallet execution', () => {
   })
   it('rejects expired or malformed expiry before preparing a payment', async () => {
     const f = fixture(), t = transport(), wallet = createSessionWallet(t, escrow), preparePayment = vi.fn()
-    const method = clientSession({ chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
-      maxUnitAmount: '1', maxCumulativeAmount: '100', wallet, preparePayment })
+    const method = clientSession({ permit2Contract: permit2, chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
+      maxDeposit: '300', maxUnitAmount: '1', maxCumulativeAmount: '100', wallet, preparePayment })
     for (const expires of ['invalid', new Date(Date.now() - 1).toISOString()]) await expect(method.createCredential({ challenge: { ...f.challenge(), expires } })).rejects.toThrow(/expired/)
     expect(preparePayment).not.toHaveBeenCalled(); expect(t.send).not.toHaveBeenCalled()
   })
@@ -181,8 +202,8 @@ describe('session client policy before wallet execution', () => {
   it('rechecks expiry after payment preparation and after an approval is confirmed', async () => {
     vi.useFakeTimers()
     const f = fixture(), t = transport(), wallet = createSessionWallet(t, escrow)
-    const method = clientSession({ chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
-      maxUnitAmount: '1', maxCumulativeAmount: '100', wallet, preparePayment: async () => {
+    const method = clientSession({ permit2Contract: permit2, chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
+      maxDeposit: '300', maxUnitAmount: '1', maxCumulativeAmount: '100', wallet, preparePayment: async () => {
         vi.setSystemTime(Date.now() + 360_000)
         return { action: 'open', type: 'hash', deposit: '200', cumulativeAmount: '100' }
       } })
@@ -240,7 +261,7 @@ describe('session client policy before wallet execution', () => {
     const f = fixture(), t = transport(), wallet = createSessionWallet(t, escrow)
     f.request.amount = '10'
     const plan = { action: 'open', type: 'hash', deposit: '9', cumulativeAmount: '1' } as const
-    const method = clientSession({ chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
+    const method = clientSession({ permit2Contract: permit2, chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
       maxUnitAmount: '10', maxCumulativeAmount: '100', wallet, preparePayment: async () => plan })
     const execute = vi.spyOn(wallet, 'createPayload')
     await expect(method.createCredential({ challenge: f.challenge() })).rejects.toThrow(/one service unit/)
@@ -332,8 +353,8 @@ describe('session client policy before wallet execution', () => {
     f.request.methodDetails = { ...f.request.methodDetails, channelId: id, credentialTypes: ['permit2'], feePayer: true, permit2Contract: permit2 }
     const plan: S.PaymentPlan = { action: 'topUp', type: 'permit2', channelId: id, additionalDeposit: '10',
       authorization: { from: other.address, permitted: { token, amount: '10' }, nonce: '7', deadline: String(Math.floor(Date.now() / 1000) + 60), witness: { channelId: id } } }
-    const method = clientSession({ chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: other.address,
-      maxUnitAmount: '1', maxCumulativeAmount: '100', wallet, preparePayment: async () => plan })
+    const method = clientSession({ permit2Contract: permit2, chainIds: [chainId], currencies: [token], escrowContracts: [escrow], recipients: [recipient], payer: other.address,
+      maxDeposit: '300', maxUnitAmount: '1', maxCumulativeAmount: '100', wallet, preparePayment: async () => plan })
     const header = await method.createCredential({ challenge: f.challenge() })
     expect(Credential.deserialize(header)).toMatchObject({ source: P.formatSource(other.address, chainId), payload: { action: 'topUp', type: 'permit2' } })
     expect(t.signTypedData).toHaveBeenCalledTimes(2); expect(t.send).not.toHaveBeenCalled()

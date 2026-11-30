@@ -1,3 +1,4 @@
+import { encodeSignedTransaction } from '../src/tronweb/Transaction.js'
 import { Challenge, Credential, Receipt, Store } from 'mppx'
 import { TronWeb, utils } from 'tronweb'
 import type { Types as TronTypes } from 'tronweb'
@@ -33,10 +34,12 @@ const request = (): C.Request => ({ amount: '100', currency: token, recipient,
 const challenge = (): C.Challenge => ({ id: 'challenge-id', realm: 'api.test', request: request() })
 function adapter(): C.Adapter {
   return {
+    relayer: recipient, checkSigner: async () => {},
+    async prepare(c, p, payer) { return { hash, broadcast: () => this.submit(c, p, payer) } },
     chainId, payer: account.address, signTypedData: sign,
     tokenState: vi.fn(async () => ({ balance: 1000n, allowance: 1000n })), nonceUsed: vi.fn(async () => false),
     simulate: vi.fn(async () => {}), submit: vi.fn(async () => hash), verify: vi.fn(async h => ({ hash: h })),
-    createTransaction: vi.fn(async (_r, broadcast) => broadcast ? hash : '{"signed":"protobuf"}'),
+    createTransaction: vi.fn(async (_r, broadcast) => broadcast ? hash : '0xaabb'),
   }
 }
 async function permit(c = challenge()): Promise<C.Permit2Payload> {
@@ -85,9 +88,9 @@ describe('TRON protocol primitives', () => {
   it.each(['TRX', P.zeroAddress, P.toBase58Address(P.zeroAddress)])('rejects native currency %s for both intents', currency => {
     expect(() => C.RequestSchema.parse({ ...request(), currency })).toThrow()
     expect(() => S.RequestSchema.parse({ amount: '1', currency, recipient, methodDetails: { chainId, escrowContract: escrow } })).toThrow()
-    expect(() => serverTron.charge({ adapter: adapter(), chainId, currency, recipient })).toThrow()
+    expect(() => serverTron.charge({ store: Store.memory(), adapter: adapter(), chainId, currency, recipient })).toThrow()
     expect(() => clientTron.charge({ adapter: adapter(), chainIds: [chainId], currencies: [currency], recipients: [recipient], maxAtomicAmount: '100' })).toThrow()
-    expect(() => serverTron.session({ adapter: sessionFixture().adapter, currency, recipient, store: Store.memory() })).toThrow()
+    expect(() => serverTron.session({ verifiedCurrencies: [token], adapter: sessionFixture().adapter, currency, recipient, store: Store.memory() })).toThrow()
     expect(() => clientTron.session({ chainIds: [chainId], currencies: [currency], escrowContracts: [escrow], recipients: [recipient], payer: account.address,
       maxUnitAmount: '1', maxCumulativeAmount: '100', wallet: { adapter: sessionFixture().adapter, signRequest: async () => { throw new Error('Must not be called') }, createPayload: async () => { throw new Error('Must not be called') } }, preparePayment: async () => { throw new Error('Must not be called') } })).toThrow()
   })
@@ -97,7 +100,7 @@ describe('TRC-20 charge', () => {
   it('runs the automatic HTTP 402 -> Permit2 credential -> retry -> receipt flow', async () => {
     const serverAdapter = adapter()
     const server = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', methods: [serverTron.charge({
-      adapter: serverAdapter, chainId, currency: token, recipient, credentialTypes: ['permit2'], permit2: { address: permit2, spender: recipient },
+      store: Store.memory(), adapter: serverAdapter, chainId, currency: token, recipient, credentialTypes: ['permit2'], permit2: { address: permit2, spender: recipient },
     })] })
     const route = server.charge({ amount: '100', externalId: 'invoice-1' })
     const client = ClientMppx.create({ polyfill: false, methods: [clientTron.charge({ adapter: adapter(), chainIds: [chainId], currencies: [token], recipients: [recipient], maxAtomicAmount: '100', permit2: { address: permit2, spender: recipient } })],
@@ -203,7 +206,7 @@ describe('TRC-20 charge', () => {
   })
   it('reserves a challenge before concurrent settlement and preserves receipt extensions', async () => {
     const a = adapter()
-    const method = serverCharge({ adapter: a, chainId, currency: token, recipient, credentialTypes: ['permit2'], permit2: { address: permit2, spender: recipient } })
+    const method = serverCharge({ store: Store.memory(), adapter: a, chainId, currency: token, recipient, credentialTypes: ['permit2'], permit2: { address: permit2, spender: recipient } })
     const c = challenge()
     const v = verification(c, await permit(c))
     const results = await Promise.allSettled([method.verify(v), method.verify(v)])
@@ -213,22 +216,23 @@ describe('TRC-20 charge', () => {
     if (receipt.status === 'fulfilled') expect(Receipt.deserialize(Receipt.serialize(receipt.value))).toMatchObject({ chainId, challengeId: c.id, externalId: 'invoice-1' })
   })
   it('rejects hash reuse across two challenges', async () => {
-    const method = serverCharge({ adapter: adapter(), chainId, currency: token, recipient, credentialTypes: ['hash'], authorizeHash: () => account.address })
+    const method = serverCharge({ store: Store.memory(), adapter: adapter(), chainId, currency: token, recipient, credentialTypes: ['hash'], authorizeHash: () => account.address })
     await method.verify(verification(challenge(), { type: 'hash', hash }))
     await expect(method.verify(verification({ ...challenge(), id: 'other' }, { type: 'hash', hash }))).rejects.toThrow(/consumed/)
   })
   it('allows a valid payment retry after hash verification fails', async () => {
     const a = adapter()
     a.verify = vi.fn().mockRejectedValueOnce(new Error('Unconfirmed')).mockResolvedValue({ hash })
-    const method = serverCharge({ adapter: a, chainId, currency: token, recipient, credentialTypes: ['hash'], authorizeHash: () => account.address })
+    const method = serverCharge({ store: Store.memory(), adapter: a, chainId, currency: token, recipient, credentialTypes: ['hash'], authorizeHash: () => account.address })
     const v = verification(challenge(), { type: 'hash', hash })
-    await expect(method.verify(v)).rejects.toThrow(/Unconfirmed/)
+    await expect(method.verify(v)).rejects.toMatchObject({ status: 500 })
     await expect(method.verify(v)).resolves.toMatchObject({ reference: hash })
   })
   it('preserves an uncertain submission reservation instead of charging twice', async () => {
     const a = adapter()
     a.submit = vi.fn(async () => { throw new Error('RPC timeout') })
-    const method = serverCharge({ adapter: a, chainId, currency: token, recipient, credentialTypes: ['permit2'], permit2: { address: permit2, spender: recipient } })
+    a.verify = vi.fn(async () => { throw new Error('Confirmation unavailable') })
+    const method = serverCharge({ store: Store.memory(), adapter: a, chainId, currency: token, recipient, credentialTypes: ['permit2'], permit2: { address: permit2, spender: recipient } })
     const v = verification(challenge(), await permit())
     await expect(method.verify(v)).rejects.toMatchObject({ status: 503 })
     await expect(method.verify(v)).rejects.toMatchObject({ status: 503 })
@@ -244,7 +248,7 @@ function sessionFixture() {
     verifyTransaction: vi.fn(async () => {}), close: vi.fn(async (_id, amount) => { chain.finalized = true; chain.settled = amount; return { hash } }),
     settle: vi.fn(async (_id, amount) => { chain.settled = amount; return { hash } }) }
   const store = Store.memory()
-  const manager = new SessionManager({ adapter, currency: token, recipient, store })
+  const manager = new SessionManager({ verifiedCurrencies: [token], adapter, currency: token, recipient, store })
   const voucher = async (amount: string): Promise<Extract<S.Payload, { action: 'voucher' }>> => ({ action: 'voucher', channelId, cumulativeAmount: amount,
     signature: await sign(P.voucherTypedData({ chainId, escrowContract: escrow, channelId, cumulativeAmount: amount })) })
   const open = async (amount = '50') => manager.accept(request, { ...await voucher(amount), action: 'open', type: 'hash', hash, salt }, P.formatSource(account.address, chainId))
@@ -269,14 +273,14 @@ describe('session vouchers and durable accounting', () => {
   it('rejects wrong-network sponsored funding before the funding adapter can run', async () => {
     const f = sessionFixture()
     f.adapter.fund = vi.fn(async () => hash)
-    const manager = new SessionManager({ adapter: f.adapter, currency: token, recipient, store: Store.memory(), credentialTypes: ['permit2'], permit2Contract: permit2 })
+    const manager = new SessionManager({ verifiedCurrencies: [token], adapter: f.adapter, currency: token, recipient, store: Store.memory(), credentialTypes: ['permit2'], permit2Contract: permit2 })
     const request = { ...f.request, methodDetails: { ...f.request.methodDetails, chainId: chainId + 1 } }
     await expect(manager.accept(request, await f.voucher('50'))).rejects.toThrow(/route mismatch/)
     expect(f.adapter.fund).not.toHaveBeenCalled()
   })
   it('runs session open/voucher HTTP requests and preserves session receipts and Problem Details', async () => {
     const f = sessionFixture()
-    const method = serverTron.session({ adapter: f.adapter, currency: token, recipient, store: f.store })
+    const method = serverTron.session({ verifiedCurrencies: [token], adapter: f.adapter, currency: token, recipient, store: f.store })
     const server = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', methods: [method] })
     const route = server.session({ amount: '10' })
     const initial = await route(new Request('https://api.test/session'))
@@ -310,7 +314,7 @@ describe('session vouchers and durable accounting', () => {
     expect((await f.manager.accept(f.request, await f.voucher('40'))).acceptedCumulative).toBe('50')
     const stale = await f.voucher('40')
     stale.signature = await other.signTypedData(P.voucherTypedData({ chainId, escrowContract: escrow, channelId: f.channelId, cumulativeAmount: '40' }) as TypedDataDefinition)
-    await expect(f.manager.accept(f.request, stale)).rejects.toMatchObject({ code: 'invalid-signature' })
+    await expect(f.manager.accept(f.request, stale)).rejects.toMatchObject({ code: 'signer-mismatch' })
   })
   it('atomically prevents overspending and deduplicates request keys after recreation', async () => {
     const f = sessionFixture()
@@ -319,7 +323,7 @@ describe('session vouchers and durable accounting', () => {
     expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1)
     await f.manager.accept(f.request, await f.voucher('50'))
     await f.manager.consume(f.request, f.channelId, 1, 'request-1')
-    const recreated = new SessionManager({ adapter: f.adapter, currency: token, recipient, store: f.store })
+    const recreated = new SessionManager({ verifiedCurrencies: [token], adapter: f.adapter, currency: token, recipient, store: f.store })
     expect((await recreated.consume(f.request, f.channelId, 1, 'request-1')).spent).toBe('20')
     await expect(recreated.consume(f.request, f.channelId, 2, 'request-1')).rejects.toThrow(/different cost/)
   })
@@ -378,12 +382,24 @@ describe('TRON settlement adapters', () => {
     const tx = { ...unsigned, raw_data_hex: utils.transaction.txPbToRawDataHex(protobuf), txID: utils.transaction.txPbToTxID(protobuf).replace(/^0x/, '') }
     const signed = await wallet.trx.sign(tx as unknown as TronTypes.Transaction)
     const transport = createTronWebTransport(wallet, { chainId })
-    expect(await transport.inspectTransaction(JSON.stringify(signed), account.address)).toMatchObject({ to: token, data })
-    expect(await transport.inspectTransaction(JSON.stringify(signed))).toMatchObject({ from: account.address, to: token, data })
-    await expect(transport.inspectTransaction(JSON.stringify(signed), other.address)).rejects.toThrow(/signer mismatch/)
+    vi.spyOn(wallet.trx, 'getAccount').mockResolvedValue({ address: account.address } as TronTypes.Account)
+    const envelope = await encodeSignedTransaction(signed)
+    expect(await transport.inspectTransaction(envelope, account.address)).toMatchObject({ to: token, data })
+    expect(await transport.inspectTransaction(envelope)).toMatchObject({ from: account.address, to: token, data })
+    await expect(transport.inspectTransaction(envelope, other.address)).rejects.toThrow(/signer mismatch/)
+    const permission = { threshold: 2, keys: [{ address: account.address, weight: 1 }, { address: other.address, weight: 1 }] }
+    vi.mocked(wallet.trx.getAccount).mockResolvedValue({ address: account.address, owner_permission: permission } as TronTypes.Account)
+    await expect(transport.inspectTransaction(envelope)).rejects.toThrow(/permission/)
+    await expect(transport.checkSigner!(account.address)).rejects.toThrow(/permission/)
+    const second = utils.crypto.ECKeySign(utils.code.hexStr2byteArray(tx.txID), utils.code.hexStr2byteArray('22'.repeat(32)))
+    const multisigned = await encodeSignedTransaction({ ...signed, signature: [...signed.signature, second] })
+    expect((await transport.inspectTransaction(multisigned)).from).toBe(account.address)
+    const duplicate = await encodeSignedTransaction({ ...signed, signature: [...signed.signature, ...signed.signature] })
+    await expect(transport.inspectTransaction(duplicate)).rejects.toThrow(/permission/)
+    await expect(transport.inspectTransaction(JSON.stringify(signed))).rejects.toThrow(/protobuf/)
     const tampered = JSON.parse(JSON.stringify(signed))
     tampered.raw_data.contract[0].parameter.value.data = `${data.slice(2, -1)}1`
-    await expect(transport.inspectTransaction(JSON.stringify(tampered), account.address)).rejects.toThrow(/mismatch/)
+    await expect(encodeSignedTransaction(tampered)).rejects.toThrow(/mismatch/)
     const withNativeValue = {
       ...unsigned,
       raw_data: { ...unsigned.raw_data, contract: unsigned.raw_data.contract.map(c => ({ ...c,
@@ -393,7 +409,7 @@ describe('TRON settlement adapters', () => {
     const nativeProtobuf = utils.transaction.txJsonToPb(withNativeValue)
     const nativeTx = { ...withNativeValue, raw_data_hex: utils.transaction.txPbToRawDataHex(nativeProtobuf), txID: utils.transaction.txPbToTxID(nativeProtobuf).replace(/^0x/, '') }
     const signedNative = await wallet.trx.sign(nativeTx as unknown as TronTypes.Transaction)
-    await expect(transport.inspectTransaction(JSON.stringify(signedNative), account.address)).rejects.toThrow(/Invalid or expired token transfer/)
+    await expect(transport.inspectTransaction(await encodeSignedTransaction(signedNative), account.address)).rejects.toThrow(/Invalid or expired token transfer/)
   })
   it('rejects a successful native-transfer receipt without a matching TRC-20 event', async () => {
     const t = transport()

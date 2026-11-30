@@ -42,7 +42,7 @@ The package provides these entry points:
 - **A private key is not an address.** When an app configures a private key, the corresponding wallet signs. Your app owns key management and access control.
 - Addresses can be Base58Check (`T...`), `41`-prefixed hex, or 20-byte `0x` hex. The SDK compares the underlying account values. Use `toBase58Address` when displaying an address.
 
-Your app configures `fullHost` on the TronWeb instance and passes the matching numeric `chainId` to `createTronWebTransport`. Use the same network for payer, merchant and relayer connections.
+Your app configures `fullHost` on the TronWeb instance and passes the matching numeric `chainId` to `createTronWebTransport`. Use the same network for payer, merchant and relayer connections. The built-in charge adapter verifies the endpoint's genesis block before issuing challenges.
 
 | Network | TronWeb `fullHost` (TronGrid) | SDK `chainId` | SDK build `.env` key for Session |
 | --- | --- | --- | --- |
@@ -388,7 +388,9 @@ const session = createConfiguredSession(relayerTransport, {
 })
 await session.inspect()
 
+// Deployment addresses audited for exact transfers and non-rebasing balances.
 const sessionMethod = tron.session({
+  verifiedCurrencies: verifiedExactTransferTokens,
   adapter: session.serverAdapter(merchantTransport.signTypedData!),
   currency: tokenAddress,
   recipient: merchantAddress,
@@ -516,8 +518,8 @@ The local test app uses JSON journals in `.data/session`. Those filenames and it
 - For wallet-funded opens and top-ups, provide an atomic `fundingStore` to `createSessionWallet` or `createConfiguredSession` to retain pending funding across restarts. On `SessionFundingPendingError`, retain its `channelId` and any `hash`. Retry the same funding plan with an active challenge and the same store. The wallet checks the saved submission before creating the credential. Once it returns a credential, save and reuse it if the HTTP submission fails.
 - Call `sessionMethod.manager.reconcile(channelId)` after an uncertain settlement or close. For saved sponsored funding, use `manager.reconcileFunding(request, channelId, funding)` with the original signed funding data. These calls check existing submissions without sending a new transaction or delivering content. Confirmed failures release the operation so the app can choose to retry. Unknown results remain pending.
 - Retain the exact signed funding authorization and known transaction hash. The server can verify a saved funding transaction even after the permit expires. If the server never recorded a hash, investigate the relayer's wallet.
-- A service debit is persisted before delivery. If delivery fails afterward, the app must reconcile the service result or recover its cached response. A new signed request is a new service attempt; an `Idempotency-Key` header alone does not bypass billing.
-- For payer recovery, request forced close, wait until the on-chain close timestamp plus the contract's grace period, then withdraw the unsettled remainder. The merchant may settle during the waiting period. The built-in adapter cannot automatically confirm external forced withdrawal in server accounting; that needs a custom `confirmedChannel` adapter at the required confirmation depth.
+- A service debit is persisted before delivery. If delivery fails afterward, the app must reconcile the service result or recover its cached response. A retry with the same challenge and `Idempotency-Key` is rejected before another debit, including when the client signs a fresh nonce.
+- For payer recovery, request forced close, wait until the on-chain close timestamp plus the contract's grace period, then withdraw the unsettled remainder. The merchant may settle during the waiting period. The built-in transport can reconcile external withdrawals using a solidified channel snapshot under the default depth policy. A custom depth policy needs equivalent confirmed evidence.
 - Keep a deployment binding with saved client state: `session.stateBinding({ serverUrl, recipient, payer })`. Reject saved state when it no longer matches the configured wallets, token, network, and escrow.
 - For explicit approval and forced recovery, use `beforeSubmit` to save a pending reservation after simulation and `onSubmitted(hash)` to save the transaction hash before waiting for confirmation. If the outcome is uncertain, retain those records and check the original transaction before retrying.
 - Request records are capped by `maxIdempotencyRecords` (default **10,000 per channel**). At the limit, new records fail before charging. Once the channel is closed and `requestRetentionMs` has elapsed (default **24 hours**), schedule `manager.pruneRequests(channelId)` to remove expired records in batches. Active records are retained; the closed-channel marker remains so cleanup cannot reopen the channel.

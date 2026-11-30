@@ -17,6 +17,7 @@ export function readBuildEscrowAddresses(path: URL) {
   for (const [chainId, variable] of [
     [chains.nile, 'TRON_SESSION_ESCROW_ADDRESS_NILE'],
     [chains.mainnet, 'TRON_SESSION_ESCROW_ADDRESS_MAINNET'],
+    [chains.shasta, 'TRON_SESSION_ESCROW_ADDRESS_SHASTA'],
   ] as const) {
     const value = env[variable]?.trim()
     if (!value) continue
@@ -25,7 +26,7 @@ export function readBuildEscrowAddresses(path: URL) {
     addresses[chainId] = parsed.data
   }
   if (Object.keys(addresses).length === 0) {
-    throw new Error('Set TRON_SESSION_ESCROW_ADDRESS_NILE or TRON_SESSION_ESCROW_ADDRESS_MAINNET in SDK .env.')
+    throw new Error('Set TRON_SESSION_ESCROW_ADDRESS_NILE or TRON_SESSION_ESCROW_ADDRESS_MAINNET or TRON_SESSION_ESCROW_ADDRESS_SHASTA in SDK .env.')
   }
   return addresses
 }

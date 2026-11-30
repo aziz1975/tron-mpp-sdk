@@ -32,7 +32,7 @@ function fixture(options: Partial<SessionParameters> = {}) {
     fund: vi.fn(async () => hash), settle: vi.fn(async (_id, amount) => { chain.settled = amount; return { hash } }),
     close: vi.fn(async () => { chain.finalized = true; return { hash } }),
   }
-  const parameters: SessionParameters = { adapter, currency: token, recipient, store: Store.memory(),
+  const parameters: SessionParameters = { verifiedCurrencies: [token], adapter, currency: token, recipient, store: Store.memory(),
     credentialTypes: ['hash', 'permit2', 'authorization'], permit2Contract: permit2, authorizationDomain: domain, ...options }
   const method = session(parameters)
   const server = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', methods: [method] })
@@ -97,6 +97,50 @@ describe('HTTP session authentication and replay protection', () => {
     expect(await f.method.manager.state(id)).toMatchObject({ spent: '1' })
   })
 
+  it('accepts a draft voucher using a separately authenticated payer', async () => {
+    const f = fixture({ authenticateRequest: async request => request.headers.get('x-test-payer') })
+    const c = await f.challenge()
+    const header = f.header(c, await f.openPayload('2'))
+    expect((await f.submit(header, { 'x-test-payer': other.address })).status).toBe(402)
+    expect((await f.submit(header, { 'x-test-payer': account.address })).status).toBe(200)
+    expect((await f.method.manager.state(id))?.spent).toBe('1')
+  })
+  it('ends an exhausted managed stream with a voucher request and a final receipt', async () => {
+    const f = fixture({ chargeOnVerify: false })
+    const { c } = await f.open('1')
+    const response = await f.method.manager.stream(c, id, async function* () { yield 'data: first\n\n'; yield 'data: second\n\n' })
+    expect(Receipt.fromResponse(response)).toMatchObject({ spent: '0' })
+    const body = await response.text()
+    expect(body).toContain('data: first')
+    expect(body).not.toContain('data: second')
+    expect(body).toContain('event: payment-need-voucher')
+    expect(body).toContain('event: payment-receipt')
+    expect(await f.method.manager.state(id)).toMatchObject({ spent: '1' })
+  })
+  it('closes idle channels with their highest persisted voucher', async () => {
+    vi.useFakeTimers()
+    const f = fixture({ maintenance: { idleTimeoutMs: 1000, onError: vi.fn() } })
+    try {
+      await f.open('2')
+      await f.method.manager.maintain()
+      expect(f.adapter.close).not.toHaveBeenCalled()
+      vi.setSystemTime(Date.now() + 2000)
+      await f.method.manager.maintain()
+      expect(f.adapter.close).toHaveBeenCalledWith(id, '2', expect.any(String))
+    } finally { f.method.manager.cleanup(); vi.useRealTimers() }
+  })
+  it('settles a forced close after restarting the watcher', async () => {
+    const f = fixture({ maintenance: { onError: vi.fn() } })
+    await f.open('2')
+    f.method.manager.cleanup()
+    f.chain.closeRequestedAt = String(Math.floor(Date.now() / 1000))
+    const resumed = session(f.parameters)
+    try {
+      await resumed.manager.maintain()
+      expect(f.adapter.settle).toHaveBeenCalledWith(id, '2', expect.any(String))
+      expect((await resumed.manager.state(id))?.settledOnChain).toBe('2')
+    } finally { resumed.manager.cleanup() }
+  })
   it('rejects credential replay even when the untrusted Idempotency-Key is changed', async () => {
     const f = fixture(), { credential } = await f.open()
     for (const key of ['repeat', 'different']) {
@@ -108,20 +152,23 @@ describe('HTTP session authentication and replay protection', () => {
     expect(await f.method.manager.state(id)).toMatchObject({ spent: '1', requestCount: 1 })
   })
 
-  it('charges fresh signed requests separately when they reuse the same Idempotency-Key', async () => {
+  it('deduplicates fresh signed retries of the same challenge and Idempotency-Key', async () => {
     const f = fixture(); await f.open()
     const c = await f.challenge()
     let executions = 0
     for (let i = 0; i < 3; i++) {
       const payload = await authorizeSessionRequest(c, await f.voucher(), sign)
       const result = await f.submit(f.header(c, payload), { 'Idempotency-Key': 'same-key' })
-      expect(result.status).toBe(200)
-      if (result.status === 402) throw new Error('Unexpected rejection')
+      if (i > 0) {
+        expect(result.status === 402 && result.challenge.status).toBe(409)
+        continue
+      }
+      if (result.status !== 200) throw new Error('Expected first operation to succeed')
       executions++
       await result.withReceipt(Response.json({ executions }))
     }
-    expect(executions).toBe(3)
-    expect(await f.method.manager.state(id)).toMatchObject({ spent: '4', requestCount: 4 })
+    expect(executions).toBe(1)
+    expect(await f.method.manager.state(id)).toMatchObject({ spent: '2', requestCount: 2 })
   })
 
   it('permits only one concurrent request with the same signed nonce', async () => {
@@ -377,7 +424,7 @@ describe('contract-wallet Permit2 top-ups', () => {
       authorization: { from: contract, permitted: { token, amount: '10' }, nonce: '3', deadline: '9999999999', witness: { channelId: id } } }
     const payload = await authorizeSessionRequest(c, body, async () => '0x1234')
     expect((await f.submit(f.header(c, payload, P.formatSource(contract, chainId)))).status).toBe(200)
-    expect(f.adapter.contractSignature).toHaveBeenCalledTimes(2)
+    expect(f.adapter.contractSignature).toHaveBeenCalledTimes(3)
     expect(f.adapter.fund).toHaveBeenCalledTimes(1)
     expect(await f.method.manager.state(id)).toMatchObject({ deposit: '110', spent: '1' })
   })

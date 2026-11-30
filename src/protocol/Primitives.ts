@@ -10,6 +10,18 @@ const base58 = createBase58check((bytes: Uint8Array) => sha256(bytes, 'bytes'))
 export const zeroAddress = `0x${'0'.repeat(40)}` as Address
 export const chains = { mainnet: 728126428, nile: 3448148188, shasta: 2494104990 } as const
 
+/** Published deployments. Other networks require an explicit application deployment. */
+export const permit2Deployments: Readonly<Partial<Record<number, string>>> = Object.freeze({
+  [chains.mainnet]: 'TTJxU3P8rHycAyFY4kVtGNfmnMH4ezcuM9',
+  [chains.nile]: 'TEetQ5ohtKF5eAF9ec6jbvdTzcLDsB6jTs',
+})
+
+export function permit2Address(chainId: number, override?: string): Address {
+  const address = override ?? permit2Deployments[chainId]
+  if (!address) throw new Error('No Permit2 deployment configured for this network.')
+  return TokenAddressSchema.parse(address)
+}
+
 /** Exact domain name required by the session specification. */
 const channelDomainName = 'EVM Payment Channel'
 function channelDomain(chainId: number, escrowContract: string): TypedData['domain'] {
@@ -33,9 +45,9 @@ export function formatSource(payer: string, chainId: number): string {
   return `did:pkh:tron:${chainId}:${toBase58Address(payer)}`
 }
 export function parseSource(value: string | undefined, chainId: number): Address {
-  const prefix = `did:pkh:tron:${chainId}:`
-  if (!value?.startsWith(prefix)) throw new Error('Missing or wrong-chain TRON source.')
-  return normalizeAddress(value.slice(prefix.length))
+  const match = /^did:pkh:tron:(0x[0-9a-fA-F]+|[1-9]\d*):([^:]+)$/.exec(value ?? '')
+  if (!match || BigInt(match[1]!) !== BigInt(chainId)) throw new Error('Missing or wrong-chain TRON source.')
+  return normalizeAddress(match[2]!)
 }
 export const AddressSchema = z.pipe(z.string().check(z.refine(value => {
   try { normalizeAddress(value); return true } catch { return false }
@@ -44,6 +56,7 @@ export const TokenAddressSchema = AddressSchema.check(z.refine(value => value !=
 export const Uint256Schema = z.string().check(z.maxLength(78, { abort: true }), z.regex(/^(0|[1-9]\d*)$/, { abort: true }), z.refine(v => BigInt(v) < 1n << 256n, { abort: true }))
 export const Uint128Schema = Uint256Schema.check(z.refine(v => BigInt(v) < 1n << 128n, { abort: true }))
 export const Bytes32Schema = z.pipe(z.string().check(z.regex(/^0x[0-9a-fA-F]{64}$/)), z.transform(v => v.toLowerCase() as Hex))
+export const TransactionIdSchema = z.pipe(z.string().check(z.regex(/^(?:0x)?[0-9a-fA-F]{64}$/)), z.transform(v => `0x${v.replace(/^0x/, '').toLowerCase()}` as Hex))
 export const SignatureSchema = z.pipe(z.string().check(z.refine(value => {
   try { assertSignature(value as Hex); return true } catch { return false }
 }, { abort: true, message: 'Expected a canonical 65-byte signature.' })), z.transform(v => v.toLowerCase() as Hex))

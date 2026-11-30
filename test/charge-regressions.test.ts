@@ -12,7 +12,8 @@ import { createChargeAdapter } from '../src/tronweb/Charge.js'
 import { verifyTransfers } from '../src/tronweb/Token.js'
 import type { TronTransport } from '../src/tronweb/Transport.js'
 import { createTronWebTransport } from '../src/tronweb/Transport.js'
-import type { TronWeb } from 'tronweb'
+import { utils, type TronWeb, type Types } from 'tronweb'
+import { encodeSignedTransaction } from '../src/tronweb/Transaction.js'
 
 const account = privateKeyToAccount(`0x${'11'.repeat(32)}`)
 const other = privateKeyToAccount(`0x${'22'.repeat(32)}`)
@@ -30,6 +31,8 @@ function challenge(type: C.CredentialType = 'transaction'): C.Challenge {
 }
 function adapter() {
   return {
+    relayer: recipient, checkSigner: async () => {},
+    async prepare(c: C.Challenge, p: Exclude<C.Payload, { type: 'hash' }>, payer: P.Transfer['to']) { return { hash, broadcast: () => this.submit(c, p, payer) } },
     chainId, payer: account.address,
     signTypedData: vi.fn((data: P.TypedData) => account.signTypedData(data as TypedDataDefinition)),
     tokenState: vi.fn(async () => ({ balance: 1000n, allowance: 1000n })), nonceUsed: vi.fn(async () => false),
@@ -37,14 +40,14 @@ function adapter() {
     simulate: vi.fn(async (_c: C.Challenge, _p: C.Payload, _payer: P.Transfer['to']) => {}),
     submit: vi.fn(async (_c: C.Challenge, _p: Exclude<C.Payload, { type: 'hash' }>, _payer: P.Transfer['to']) => hash),
     verify: vi.fn(async (h: Hex, _r: C.Request, _payer?: P.Transfer['to']): Promise<P.Settlement> => ({ hash: h })),
-    createTransaction: vi.fn(async (_r: C.Request, broadcast: boolean) => broadcast ? hash : '{"signed":"protobuf"}'),
+    createTransaction: vi.fn(async (_r: C.Request, broadcast: boolean) => broadcast ? hash : '0xaabb'),
   }
 }
 function client(a = adapter(), recipients: string[] = [recipient], credentialTypes?: readonly C.CredentialType[]) {
   return clientCharge({ adapter: a, chainIds: [chainId], currencies: [token], recipients, maxAtomicAmount: '100', permit2: { address: permit2, spender: recipient }, authorizationDomain: { name: 'Token', version: '2' }, ...(credentialTypes ? { credentialTypes } : {}) })
 }
 const echo = (c: C.Challenge) => ({ ...c, method: 'tron' as const, intent: 'charge' as const })
-const transaction: C.Payload = { type: 'transaction', signature: '{"signed":"protobuf"}' }
+const transaction: C.Payload = { type: 'transaction', signature: '0xaabb' }
 function verification(c: C.Challenge, payload: C.Payload = transaction, payerSource: string | undefined = source) {
   return { credential: { challenge: echo(c), payload, ...(payerSource ? { source: payerSource } : {}) }, request: c.request }
 }
@@ -57,6 +60,36 @@ function fixture(type: C.CredentialType = 'transaction', store: Store.AtomicStor
 afterEach(() => vi.useRealTimers())
 
 describe('charge client payment policy', () => {
+  it('emits Base58 challenge terms and rejects invalid split offers before issuance', async () => {
+    const f = fixture('permit2')
+    const route = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', methods: [f.method] }).charge
+    const result = await route({ amount: '100' })(new Request('https://api.test/paid'))
+    if (result.status !== 402) throw new Error('Expected a challenge.')
+    expect(Challenge.fromResponse(result.challenge).request).toMatchObject({ currency: P.toBase58Address(token), recipient: P.toBase58Address(recipient) })
+    expect(() => C.method.schema.request.parse({ ...f.c.request, methodDetails: { ...f.c.request.methodDetails, splits: [{ recipient, amount: '100' }] } })).toThrow(/Splits/)
+    expect(P.parseSource(source.replace(String(chainId), `0x${chainId.toString(16)}`), chainId)).toBe(account.address)
+    expect(C.HashPayloadSchema.parse({ type: 'hash', hash: hash.slice(2).toUpperCase() }).hash).toBe(hash)
+  })
+  it('requires an explicit server store', () => {
+    const f = fixture()
+    // @ts-expect-error exercise JavaScript callers too
+    expect(() => serverCharge({ ...f.parameters, store: undefined })).toThrow(/atomic replay store/)
+  })
+  it('requires source for a Permit2 credential before settlement', async () => {
+    const f = fixture('permit2')
+    const header = await client(f.a).createCredential({ challenge: echo(f.c) })
+    const payload = C.PayloadSchema.parse(Credential.deserialize(header).payload)
+    await expect(f.method.verify(verification(f.c, payload, ''))).rejects.toThrow(/source/)
+    expect(f.a.submit).not.toHaveBeenCalled()
+  })
+  it('reuses the saved hash for retries of a client-broadcast order', async () => {
+    const f = fixture('hash')
+    const method = client(f.a, [recipient], ['hash'])
+    const first = await method.createCredential({ challenge: echo(f.c) })
+    const second = await method.createCredential({ challenge: echo(f.c) })
+    expect(Credential.deserialize(second).payload).toEqual(Credential.deserialize(first).payload)
+    expect(f.a.createTransaction).toHaveBeenCalledTimes(1)
+  })
   it('broadcasts a hash charge only when the client opts in', async () => {
     const a = adapter(), c = echo(challenge('hash'))
     await expect(client(a).createCredential({ challenge: c })).rejects.toThrow(/No supported credential type/)
@@ -106,6 +139,35 @@ describe('charge client payment policy', () => {
 })
 
 describe('charge settlement recovery', () => {
+  it('blocks a hash proof on a second challenge while the same signed transaction is being sent', async () => {
+    const f = fixture()
+    let entered!: () => void, finish!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    const release = new Promise<void>(resolve => { finish = resolve })
+    const method = serverCharge({ ...f.parameters, adapter: { ...f.a, prepare: async () => ({ hash, broadcast: async () => { entered(); await release; return hash } }) } })
+    const first = method.verify(verification(f.c))
+    await started
+    try {
+      const second = serverCharge({ ...f.parameters, credentialTypes: ['hash'] })
+      const c = { ...challenge('hash'), id: 'second' }
+      await expect(second.verify(verification(c, { type: 'hash', hash }))).rejects.toMatchObject({ status: 402 })
+    } finally { finish() }
+    expect(await first).toMatchObject({ reference: hash })
+  })
+  it('persists a prepared hash before broadcast and reconciles after losing the RPC response', async () => {
+    const f = fixture()
+    const broadcast = vi.fn(async () => {
+      expect(await f.store.get(journalKey(f.c.id))).toMatchObject({ status: 'submitted', hash })
+      throw new Error('Connection closed after submission')
+    })
+    const method = serverCharge({ ...f.parameters, adapter: { ...f.a, prepare: async () => ({ hash, broadcast }) } })
+    await method.validate!(verification(f.c))
+    expect(await f.store.get(journalKey(f.c.id))).toBeNull()
+    expect(broadcast).not.toHaveBeenCalled()
+    await expect(method.verify(verification(f.c))).rejects.toMatchObject({ status: 503, hash })
+    await expect(serverCharge(f.parameters).reconcile(f.c.id)).resolves.toMatchObject({ reference: hash })
+    expect(broadcast).toHaveBeenCalledTimes(1)
+  })
   it('recovers Permit2 settlement after its nonce was consumed and the token balance changed', async () => {
     const f = fixture('permit2')
     const header = await client(f.a).createCredential({ challenge: echo(f.c) })
@@ -141,9 +203,10 @@ describe('charge settlement recovery', () => {
     expect(f.a.submit).toHaveBeenCalledTimes(1)
     expect(f.a.verify).toHaveBeenCalledTimes(1)
   })
-  it('retains an unknown submission without a hash and never broadcasts it again', async () => {
+  it('retains the prepared hash on an unclassified failure and never broadcasts it again', async () => {
     const f = fixture()
     f.a.submit.mockRejectedValueOnce(new Error('timeout'))
+    f.a.verify.mockRejectedValue(new TransactionOutcomeUnknownError(hash))
     await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 503 })
     await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 503 })
     await expect(f.method.reconcile(f.c.id)).rejects.toMatchObject({ status: 503 })
@@ -152,7 +215,7 @@ describe('charge settlement recovery', () => {
   it('releases a provably unsubmitted reservation so the same credential can retry', async () => {
     const f = fixture()
     f.a.submit.mockRejectedValueOnce(new TransactionNotSubmittedError())
-    await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 503 })
+    await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 402 })
     expect(await f.store.get(journalKey(f.c.id))).toBeNull()
     await expect(f.method.verify(verification(f.c))).resolves.toMatchObject({ reference: hash })
     expect(f.a.submit).toHaveBeenCalledTimes(2)
@@ -161,7 +224,7 @@ describe('charge settlement recovery', () => {
     const f = fixture()
     f.a.verify.mockRejectedValueOnce(new TransactionOutcomeUnknownError(hash))
     await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 503 })
-    await expect(f.method.verify(verification(f.c, { type: 'transaction', signature: 'other transaction' }))).rejects.toThrow(/reserved/)
+    await expect(f.method.verify(verification(f.c, { type: 'transaction', signature: '0xccdd' }))).rejects.toThrow(/reserved/)
     await expect(f.method.verify(verification(f.c, transaction, P.formatSource(other.address, chainId)))).rejects.toThrow(/reserved/)
     expect(f.a.verify).toHaveBeenCalledTimes(1)
     expect(f.a.submit).toHaveBeenCalledTimes(1)
@@ -238,12 +301,12 @@ describe('charge settlement recovery', () => {
     } }
     const f = fixture('transaction', store)
     await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 503, hash })
-    expect(f.a.submit).toHaveBeenCalledTimes(1)
+    expect(f.a.submit).not.toHaveBeenCalled()
   })
 })
 
 describe('optional charge source', () => {
-  it.each(['permit2', 'authorization', 'transaction', 'hash'] as const)('accepts a valid %s credential without source', async type => {
+  it.each(['authorization', 'transaction', 'hash'] as const)('accepts a valid %s credential without source', async type => {
     const f = fixture(type)
     const header = await client(f.a, [recipient], [type]).createCredential({ challenge: echo(f.c) })
     const payload = C.PayloadSchema.parse(Credential.deserialize(header).payload)
@@ -276,7 +339,7 @@ describe('optional charge source', () => {
 
 describe('hash charge authorization', () => {
   it('advertises transaction credentials by default and requires an authorizer to enable hashes', async () => {
-    const a = adapter(), options = { adapter: a, chainId, currency: token, recipient }
+    const a = adapter(), options = { store: Store.memory(), adapter: a, chainId, currency: token, recipient }
     expect(() => serverCharge({ ...options, credentialTypes: ['hash'] })).toThrow(/authorizeHash/)
     const method = serverCharge(options)
     const route = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', methods: [method] }).charge({ amount: '100' })
@@ -289,7 +352,7 @@ describe('hash charge authorization', () => {
 
   it('binds the hash to an authenticated order and verifies the receipt against the trusted payer', async () => {
     const a = adapter()
-    const method = serverCharge({ adapter: a, chainId, currency: token, recipient, credentialTypes: ['hash'],
+    const method = serverCharge({ store: Store.memory(), adapter: a, chainId, currency: token, recipient, credentialTypes: ['hash'],
       authorizeHash: ({ challenge, hash: submitted, capturedRequest }) =>
         capturedRequest?.headers.get('x-test-account') === 'authenticated' && challenge.request.externalId === 'order-1' && submitted === hash
           ? account.address : null })
@@ -320,9 +383,16 @@ describe('signed transaction submission outcomes', () => {
       : vi.fn(async () => ({ result: false, code: outcome === 'duplicate' ? 'DUP_TRANSACTION_ERROR' : 'SIGERROR' }))
     const wallet = { defaultAddress: { base58: P.toBase58Address(account.address) }, trx: { sendRawTransaction } } as unknown as TronWeb
     const t = createTronWebTransport(wallet, { chainId })
-    const result = t.broadcast(JSON.stringify({ txID: hash.slice(2) }))
+    const raw_data = { ref_block_bytes: '1234', ref_block_hash: '11'.repeat(8), expiration: 100, timestamp: 1, fee_limit: 10,
+      contract: [{ type: 'TriggerSmartContract', parameter: { type_url: 'type.googleapis.com/protocol.TriggerSmartContract',
+        value: { owner_address: `41${account.address.slice(2)}`, contract_address: `41${token.slice(2)}`, data: 'a9059cbb' } } }] }
+    const proto = utils.transaction.txJsonToPb({ raw_data })
+    const txID = utils.transaction.txPbToTxID(proto).replace(/^0x/, '')
+    const envelope = await encodeSignedTransaction({ visible: false, raw_data, raw_data_hex: utils.transaction.txPbToRawDataHex(proto), txID, signature: ['11'.repeat(65)] } as Types.SignedTransaction)
+    const result = t.broadcast(envelope)
     if (outcome === 'rejected') await expect(result).rejects.toBeInstanceOf(TransactionNotSubmittedError)
-    else await expect(result).rejects.toMatchObject({ status: 503, hash })
+    else await expect(result).rejects.toMatchObject({ status: 503, hash: `0x${txID}` })
+
   })
   it('retains an inspected transaction hash when a custom broadcast transport throws an unclassified error', async () => {
     const data = encodeFunctionData({ abi: parseAbi(['function transfer(address,uint256)']), functionName: 'transfer', args: [recipient, 100n] })

@@ -4,14 +4,25 @@ import * as S from '../protocol/Session.js'
 import * as P from '../protocol/Primitives.js'
 import { InvalidRequestError, SessionError, SessionSimulationError, TransactionNotSubmittedError, TransactionOutcomeUnknownError,
   TransactionRevertedError, parseInput, paymentBoundary } from '../protocol/Errors.js'
-import { assertIssuedChallenge, challengeTransport } from './Challenges.js'
+import { checkIssuedChallenge, challengeTransport } from './Challenges.js'
+import { meteredStream } from './SessionStream.js'
+export { receiptEvent, needVoucherEvent } from './SessionStream.js'
 import { mergeChannel, SessionRepository, type SessionOperation, type SessionState } from './SessionStore.js'
 export type { SessionState } from './SessionStore.js'
 
+type Billing = { cost: bigint; nonceKey: string; operationKey?: string | undefined }
 export type SessionParameters = {
   adapter: S.Adapter
   currency: string
+  /** Token deployments verified to transfer exact amounts and maintain non-rebasing balances. */
+  verifiedCurrencies: readonly string[]
   recipient: string
+  /** Authenticate a draft credential via the HTTP application's existing identity. */
+  authenticateRequest?: (request: Method.CapturedRequest, challenge: S.Challenge) => Promise<string | null>
+  minimumSponsoredDeposit?: string
+  /** Enable the durable forced-close watcher and optional idle closure. */
+  maintenance?: { intervalMs?: number; idleTimeoutMs?: number; onError: (error: unknown) => void }
+  maxVouchersPerSecond?: number
   authorizationDomain?: P.AuthorizationDomain
   credentialTypes?: readonly ('hash' | 'permit2' | 'authorization')[]
   permit2Contract?: string
@@ -36,9 +47,29 @@ function definitiveFailure(error: unknown): boolean {
 }
 
 export class SessionManager {
+  async limitVoucher(channelId: Hex) {
+    const id = P.Bytes32Schema.parse(channelId)
+    const limit = this.parameters.maxVouchersPerSecond ?? 10
+    // Use the existing channel record to bound storage for untrusted channel IDs.
+    const allowed = await this.records.update(id, state => {
+      if (!state) return { op: 'noop', result: true }
+      const second = Math.floor(Date.now() / 1000)
+      const count = state.rate?.second === second ? state.rate.count + 1 : 1
+      if (count > limit) return { op: 'noop', result: false }
+      return { op: 'set', value: { ...state, rate: { second, count } }, result: true }
+    })
+    if (!allowed) fail('rate-limited', 429, 'Voucher rate limit exceeded.')
+  }
+
+  private readonly streams = new Map<Hex, AbortController>()
+  private timer?: ReturnType<typeof setInterval>
+  private sweep: Promise<void> | undefined
+  private readonly activeKey: string
   private readonly records: SessionRepository
   constructor(readonly parameters: SessionParameters) {
-    P.TokenAddressSchema.parse(parameters.currency)
+    const currency = P.TokenAddressSchema.parse(parameters.currency)
+    if (!parameters.verifiedCurrencies?.some(token => P.isSameAddress(token, currency))) throw new Error('Session currency requires an independently verified exact-transfer token deployment.')
+    if (parameters.minimumSponsoredDeposit !== undefined) P.Uint128Schema.parse(parameters.minimumSponsoredDeposit)
     if (typeof parameters.store.update !== 'function') throw new TypeError('An atomic session store is required.')
     const max = parameters.maxIdempotencyRecords ?? 10_000
     const retention = parameters.requestRetentionMs ?? 86_400_000
@@ -46,6 +77,18 @@ export class SessionManager {
     if (!Number.isSafeInteger(retention) || retention < 0) throw new RangeError('requestRetentionMs must be a nonnegative safe integer.')
     this.records = new SessionRepository(parameters.store,
       `tron:session:${parameters.adapter.chainId}:${P.normalizeAddress(parameters.adapter.escrowContract).toLowerCase()}`, max, retention)
+    this.activeKey = `tron:session:active:${parameters.adapter.chainId}:${P.normalizeAddress(parameters.adapter.escrowContract)}:${P.normalizeAddress(parameters.recipient)}:${P.normalizeAddress(parameters.currency)}`
+    const rate = parameters.maxVouchersPerSecond ?? 10
+    if (!Number.isSafeInteger(rate) || rate < 1) throw new RangeError('Invalid voucher rate limit.')
+    if (parameters.maintenance) {
+      const { intervalMs = 60_000, idleTimeoutMs, onError } = parameters.maintenance
+      if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs >= 900_000 || typeof onError !== 'function') throw new RangeError('Invalid session maintenance interval or error handler.')
+      if (idleTimeoutMs !== undefined && (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1)) throw new RangeError('Invalid idle timeout.')
+      const tick = () => { void this.maintain().catch(onError) }
+      this.timer = setInterval(tick, intervalMs)
+      this.timer.unref?.()
+      tick()
+    }
   }
   private binding(request: S.Request) { return JSON.stringify([request.amount, request.currency, request.recipient, request.unitType ?? '', request.externalId ?? '', request.methodDetails.minVoucherDelta ?? '0']) }
   state(id: Hex): Promise<SessionState | null> {
@@ -81,24 +124,31 @@ export class SessionManager {
   }
 
   accept(requestInput: S.Request, payloadInput: S.Payload, source?: string): Promise<SessionState> {
-    return paymentBoundary(() => this.acceptValidated(parseInput(S.RequestSchema, requestInput, 'session request'),
-      parseInput(S.PayloadSchema, payloadInput, 'session payload'), source))
+    return paymentBoundary(async () => (await this.prepare(parseInput(S.RequestSchema, requestInput, 'session request'),
+      parseInput(S.PayloadSchema, payloadInput, 'session payload'), source))())
   }
   /** HTTP callers must also verify challenge issuance and route binding. */
-  acceptRequest(challenge: S.Challenge, payloadInput: S.Payload, source?: string, options: { requireServiceUnit?: boolean } = {}): Promise<SessionState> {
-    return paymentBoundary(() => this.acceptValidated(parseInput(S.RequestSchema, challenge.request, 'session request'),
-      parseInput(S.PayloadSchema, payloadInput, 'session payload'), source, challenge, options.requireServiceUnit))
+  acceptRequest(challenge: S.Challenge, payloadInput: S.Payload, source?: string, options: { requireServiceUnit?: boolean; billing?: Billing | undefined } = {}): Promise<SessionState> {
+    return paymentBoundary(async () => (await this.prepare(parseInput(S.RequestSchema, challenge.request, 'session request'),
+      parseInput(S.PayloadSchema, payloadInput, 'session payload'), source, challenge, options.requireServiceUnit, options.billing))())
   }
   private async verifyVoucher(request: S.Request, payload: S.Payload, channel: S.Channel, deposit = channel.deposit): Promise<void> {
     if (payload.action === 'topUp') return
     const signature = payload.action === 'open' && payload.type !== 'hash' ? payload.voucherSignature : payload.signature
     const signer = P.isSameAddress(channel.authorizedSigner, P.zeroAddress) ? channel.payer : channel.authorizedSigner
-    if (!await P.verifySigner(P.voucherTypedData({ ...request.methodDetails, channelId: payload.channelId, cumulativeAmount: payload.cumulativeAmount }),
-      signature, signer, this.parameters.adapter.contractSignature)) fail('invalid-signature', 402, 'Voucher signature invalid.')
+    const data = P.voucherTypedData({ ...request.methodDetails, channelId: payload.channelId, cumulativeAmount: payload.cumulativeAmount })
+    let recovered: string | undefined
+    try { recovered = await P.recoverSigner(data, signature) } catch { /* Contract signatures may be variable length. */ }
+    const matches = recovered && P.isSameAddress(recovered, signer)
+    if (!matches && !await this.parameters.adapter.contractSignature?.(signer, P.typedDataHash(data), signature)) {
+      if (recovered) fail('signer-mismatch', 402, 'Voucher signer differs from the channel signer.')
+      fail('invalid-signature', 402, 'Voucher signature invalid.')
+    }
     if (BigInt(payload.cumulativeAmount) > BigInt(deposit)) fail('amount-exceeds-deposit', 402, 'Voucher exceeds deposit.')
   }
-  private async acceptValidated(request: S.Request, payload: S.Payload, source?: string, challenge?: S.Challenge,
-    requireServiceUnit = this.parameters.chargeOnVerify !== false): Promise<SessionState> {
+  async prepare(request: S.Request, payload: S.Payload, source?: string, challenge?: S.Challenge,
+    requireServiceUnit = this.parameters.chargeOnVerify !== false, billing?: Billing, authenticated?: string): Promise<() => Promise<SessionState>> {
+    if (challenge?.expires !== undefined && !(Date.parse(challenge.expires) > Date.now())) fail('challenge-not-found', 402, 'Session challenge expired.')
     const id = payload.channelId
     this.assertRequest(request, id)
     await this.assertGrace()
@@ -136,64 +186,87 @@ export class SessionManager {
       const accepted = BigInt(previous?.acceptedCumulative ?? before.settled)
       const spent = BigInt(previous?.spent ?? before.settled)
       const cumulative = BigInt(payload.cumulativeAmount)
-      if (payload.action === 'close' && cumulative < spent) fail('insufficient-balance', 402, 'Close voucher does not cover delivered service.')
+      if (payload.action === 'close' && cumulative < spent && accepted < spent) fail('insufficient-balance', 402, 'Close voucher does not cover delivered service.')
       if (payload.action !== 'close' && cumulative > accepted && cumulative - accepted < BigInt(request.methodDetails.minVoucherDelta ?? '0')) fail('delta-too-small', 402, 'Voucher increment below minimum.')
-      if (challenge && requireServiceUnit && payload.action !== 'close' &&
+      if (funding && challenge && requireServiceUnit && payload.action === 'open' &&
           (cumulative > accepted ? cumulative : accepted) - spent < BigInt(request.amount)) fail('insufficient-balance', 402, 'Voucher does not cover one service unit.')
     }
     if (challenge) {
       const proof = payload.requestAuthorization
-      if (!proof) fail('invalid-request-authorization', 402, 'A signed session request is required.')
       const signer = payload.action === 'topUp' ? funding?.authorization.from ?? before.payer
         : P.isSameAddress(before.authorizedSigner, P.zeroAddress) ? before.payer : before.authorizedSigner
-      if (!await P.verifySigner(S.requestAuthorizationTypedData(challenge, payload, proof.nonce), proof.signature, signer,
+      if (!proof && (!authenticated || !P.isSameAddress(authenticated, signer))) fail('invalid-request-authorization', 402, 'Session request requires payer authentication.')
+      if (proof && !await P.verifySigner(S.requestAuthorizationTypedData(challenge, payload, proof.nonce), proof.signature, signer,
         this.parameters.adapter.contractSignature)) fail('invalid-request-authorization', 402, 'Session request signature invalid.')
     }
-    if (funding) await this.fund(request, id, funding, amount!)
+    if (funding) {
+      if (payload.action === 'voucher' && funding.action === 'open' && previous) throw new InvalidRequestError('Embedded deposit cannot open an existing channel.')
+      const configuredFloor = BigInt(this.parameters.minimumSponsoredDeposit ?? '0')
+      const floor = configuredFloor > BigInt(request.amount) ? configuredFloor : BigInt(request.amount) + 1n
+      if (BigInt(amount!) < floor) fail('insufficient-balance', 402, 'Sponsored deposit below minimum.')
+      await this.fund(request, id, funding, amount!, false, true)
+    }
     if ('type' in payload && payload.type === 'hash') {
       this.source(source, request.methodDetails.chainId)
       if (!(this.parameters.credentialTypes ?? ['hash']).includes('hash')) throw new InvalidRequestError('Hash funding not configured.')
       await this.parameters.adapter.verifyTransaction(payload.hash, payload.action, id,
         payload.action === 'topUp' ? payload.additionalDeposit : undefined)
     }
-    const channel = await this.channel(request, id, payload.action === 'close' || payload.action === 'topUp')
-    if (source && funding?.action !== 'topUp' && !P.isSameAddress(this.source(source, request.methodDetails.chainId), channel.payer)) fail('signer-mismatch', 402, 'Session source mismatch.')
     if (payload.action === 'open') {
-      const expected = P.computeChannelId({ payer: channel.payer, payee: channel.payee, token: channel.token,
-        salt: payload.salt, authorizedSigner: payload.authorizedSigner, escrowContract: request.methodDetails.escrowContract, chainId: request.methodDetails.chainId })
-      if (expected !== id || !P.isSameAddress(channel.authorizedSigner, payload.authorizedSigner ?? P.zeroAddress)) throw new InvalidRequestError('Open channel identity mismatch.')
-      if (BigInt(channel.deposit) - BigInt(channel.settled) < BigInt(request.amount)) fail('insufficient-balance', 402, 'Deposit does not cover one unit.')
+      const expected = P.computeChannelId({ payer: before.payer, payee: before.payee, token: before.token, salt: payload.salt,
+        authorizedSigner: payload.authorizedSigner, escrowContract: request.methodDetails.escrowContract, chainId: request.methodDetails.chainId })
+      if (expected !== id || !P.isSameAddress(before.authorizedSigner, payload.authorizedSigner ?? P.zeroAddress)) throw new InvalidRequestError('Open channel identity mismatch.')
     }
-    if (payload.action === 'topUp') {
-      // Receipt verification binds the exact event amount. Other calls may already
-      // have observed this deposit, or additional deposits in a later snapshot.
-      if (channel.deposit !== previous!.deposit && BigInt(channel.deposit) < BigInt(previous!.deposit) + BigInt(payload.additionalDeposit)) throw new InvalidRequestError('TopUp deposit increase mismatch.')
-      return this.records.update(id, current => {
-        live(current)
-        if (current.binding !== this.binding(request)) throw new InvalidRequestError('Session terms changed.')
-        const next = mergeChannel(current, channel)
+    return async () => {
+      if (this.parameters.maintenance) await this.parameters.store.update(this.activeKey, raw => {
+        const ids = (raw ?? []) as Hex[]
+        return ids.includes(id) ? { op: 'noop', result: undefined } : { op: 'set', value: [...ids, id], result: undefined }
+      })
+      if (funding) await this.fund(request, id, funding, amount!)
+      const channel = await this.channel(request, id, payload.action === 'close' || payload.action === 'topUp')
+      if (source && funding?.action !== 'topUp' && !P.isSameAddress(this.source(source, request.methodDetails.chainId), channel.payer)) fail('signer-mismatch', 402, 'Session source mismatch.')
+      if (payload.action === 'open') {
+        const expected = P.computeChannelId({ payer: channel.payer, payee: channel.payee, token: channel.token,
+          salt: payload.salt, authorizedSigner: payload.authorizedSigner, escrowContract: request.methodDetails.escrowContract, chainId: request.methodDetails.chainId })
+        if (expected !== id || !P.isSameAddress(channel.authorizedSigner, payload.authorizedSigner ?? P.zeroAddress)) throw new InvalidRequestError('Open channel identity mismatch.')
+        if (BigInt(channel.deposit) - BigInt(channel.settled) < BigInt(request.amount)) fail('insufficient-balance', 402, 'Deposit does not cover one unit.')
+      }
+      if (payload.action === 'topUp') {
+        return this.records.update(id, current => {
+          live(current)
+          if (current.binding !== this.binding(request)) throw new InvalidRequestError('Session terms changed.')
+          if (payload.type === 'hash' && current.lastTopUp !== payload.hash &&
+              BigInt(channel.deposit) !== BigInt(current.deposit) + BigInt(payload.additionalDeposit)) throw new InvalidRequestError('TopUp deposit increase mismatch.')
+          if (payload.type !== 'hash' && channel.deposit !== previous!.deposit &&
+              BigInt(channel.deposit) < BigInt(previous!.deposit) + BigInt(payload.additionalDeposit)) throw new InvalidRequestError('TopUp deposit increase mismatch.')
+          const next = { ...mergeChannel(current, channel), lastActivity: Date.now(), ...(payload.type === 'hash' ? { lastTopUp: payload.hash } : {}) }
+          return { op: 'set', value: next, result: next }
+        })
+      }
+      const signature = payload.action === 'open' && payload.type !== 'hash' ? payload.voucherSignature : payload.signature
+      const cumulativeAmount = payload.cumulativeAmount
+      await this.verifyVoucher(request, payload, channel)
+      const binding = this.binding(request)
+      const applyVoucher = (current: SessionState | null): SessionState => {
+        if (current) live(current)
+        if (current && current.binding !== binding) throw new InvalidRequestError('Session terms changed.')
+        const initial = { ...mergeChannel(current ?? { version: 2, binding, acceptedCumulative: channel.settled, spent: channel.settled,
+          settledOnChain: channel.settled, deposit: channel.deposit, signature, closed: false, closing: false, requestCount: 0 }, channel), lastActivity: Date.now() }
+        if (BigInt(cumulativeAmount) <= BigInt(initial.acceptedCumulative)) return initial
+        if (payload.action !== 'close' && BigInt(cumulativeAmount) - BigInt(initial.acceptedCumulative) < BigInt(request.methodDetails.minVoucherDelta ?? '0')) fail('delta-too-small', 402, 'Voucher increment below minimum.')
+        return { ...initial, acceptedCumulative: cumulativeAmount, signature }
+      }
+      if (billing) return this.records.consume(id, binding, billing.cost, channel.deposit, billing.nonceKey, true, billing.operationKey, applyVoucher)
+      const state = await this.records.update(id, current => {
+        const next = applyVoucher(current)
         return { op: 'set', value: next, result: next }
       })
+      if (payload.action !== 'close') return state
+      return this.close(id, cumulativeAmount, signature)
     }
-    const signature = payload.action === 'open' && payload.type !== 'hash' ? payload.voucherSignature : payload.signature
-    const cumulativeAmount = payload.cumulativeAmount
-    await this.verifyVoucher(request, payload, channel)
-    const binding = this.binding(request)
-    const state = await this.records.update(id, current => {
-      if (current) live(current)
-      if (current && current.binding !== binding) throw new InvalidRequestError('Session terms changed.')
-      const initial = mergeChannel(current ?? { version: 2, binding, acceptedCumulative: channel.settled, spent: channel.settled,
-        settledOnChain: channel.settled, deposit: channel.deposit, signature, closed: false, closing: false, requestCount: 0 }, channel)
-      if (BigInt(cumulativeAmount) <= BigInt(initial.acceptedCumulative)) return { op: 'set', value: initial, result: initial }
-      if (payload.action !== 'close' && BigInt(cumulativeAmount) - BigInt(initial.acceptedCumulative) < BigInt(request.methodDetails.minVoucherDelta ?? '0')) fail('delta-too-small', 402, 'Voucher increment below minimum.')
-      const next = { ...initial, acceptedCumulative: cumulativeAmount, signature }
-      return { op: 'set', value: next, result: next }
-    })
-    if (payload.action !== 'close') return state
-    return this.close(id, cumulativeAmount, signature)
   }
 
-  private async fund(request: S.Request, id: Hex, funding: S.Funding, amount: string, recoverOnly = false): Promise<Hex> {
+  private async fund(request: S.Request, id: Hex, funding: S.Funding, amount: string, recoverOnly = false, validateOnly = false): Promise<Hex> {
     const key = `${this.records.key(id)}:fund:${P.typedDataHash(S.fundingTypedData(request, id, funding, this.parameters.authorizationDomain))}`
     const binding = keccak256(toBytes(PaymentRequest.serialize(funding)))
     type FundingRecord = { id: string; status: 'pending' | 'submitted' | 'verified' | 'failed' | 'unknown'; hash?: Hex; binding?: Hex }
@@ -206,6 +279,7 @@ export class SessionManager {
     if (!existing?.hash || existing.status === 'failed' || existing.binding !== binding) {
       await S.validateFunding(request, id, funding, this.parameters.authorizationDomain, this.parameters.adapter.contractSignature)
     }
+    if (validateOnly) return binding
     const operationId = crypto.randomUUID()
     const record = await this.parameters.store.update(key, (raw): Store.Change<unknown, { submit: boolean; hash: Hex | undefined; id: string }> => {
       const current = raw as FundingRecord | null
@@ -271,15 +345,82 @@ export class SessionManager {
       return this.records.consume(id, this.binding(request), cost, channel.deposit, idempotencyKey, options.rejectReplay)
     })
   }
-  private async reserve(id: Hex, kind: SessionOperation['kind'], amount?: string, signature?: Hex): Promise<SessionOperation> {
+  /** Call after HTTP authorization on a route configured with chargeOnVerify false. */
+  async stream(challenge: S.Challenge, channelId: Hex, frames: (signal: AbortSignal) => AsyncIterable<string>): Promise<Response> {
+    if (this.parameters.chargeOnVerify !== false) throw new InvalidRequestError('Metered streams require chargeOnVerify false.')
+    const request = parseInput(S.RequestSchema, challenge.request, 'session request')
+    const id = parseInput(P.Bytes32Schema, channelId, 'channel ID')
+    await this.channel(request, id)
+    const streamId = crypto.randomUUID()
+    const binding = this.binding(request)
+    const initial = await this.records.update(id, current => {
+      live(current)
+      if (current.binding !== binding) throw new InvalidRequestError('Session terms changed.')
+      const next = { ...current, streamId, lastActivity: Date.now() }
+      return { op: 'set', value: next, result: next }
+    })
+    this.streams.get(id)?.abort()
+    const owner = new AbortController()
+    this.streams.set(id, owner)
+    return meteredStream({ challenge: { ...challenge, request }, channelId: id, initial, frames,
+      state: () => this.state(id),
+      consume: async () => {
+        const channel = await this.channel(request, id)
+        return this.records.consume(id, binding, BigInt(request.amount), channel.deposit, undefined, false, undefined, undefined, streamId)
+      },
+      onFinish: () => { if (this.streams.get(id) === owner) this.streams.delete(id) },
+    }, owner)
+  }
+  cleanup(): void {
+    clearInterval(this.timer)
+    for (const stream of this.streams.values()) stream.abort()
+  }
+
+  /** A scheduler may also await this pass explicitly. Operations are fenced by the per-channel store. */
+  maintain(): Promise<void> {
+    return this.sweep ??= this.maintainActive().finally(() => { this.sweep = undefined })
+  }
+
+  private async maintainActive(): Promise<void> {
+    const ids = (await this.parameters.store.get(this.activeKey) ?? []) as Hex[]
+    const failures: unknown[] = []
+    for (const id of ids) {
+      try {
+        let state = await this.state(id)
+        if (!state) continue
+        if (state.operation) state = await this.reconcile(id)
+        if (state.operation) continue
+        if (state.closed) {
+          await this.parameters.store.update(this.activeKey, raw => ({ op: 'set', value: (raw as Hex[]).filter(key => key !== id), result: undefined }))
+          continue
+        }
+        const channel = await this.parameters.adapter.channel(id)
+        if (!channel || !P.isSameAddress(channel.payee, this.parameters.recipient) || !P.isSameAddress(channel.token, this.parameters.currency)) continue
+        if (channel.finalized) { await this.reconcile(id); continue }
+        if (channel.closeRequestedAt !== '0') {
+          if (BigInt(state.acceptedCumulative) > BigInt(channel.settled)) await this.settle(id)
+          continue
+        }
+        const idleMs = this.parameters.maintenance?.idleTimeoutMs
+        if (idleMs && state.lastActivity !== undefined && state.lastActivity <= Date.now() - idleMs) {
+          const operation = await this.reserve(id, 'close', undefined, undefined, Date.now() - idleMs)
+          await this.execute(id, operation)
+        }
+      } catch (error) { failures.push(error) }
+    }
+    if (failures.length) throw new AggregateError(failures, 'Session maintenance failed.')
+  }
+  private async reserve(id: Hex, kind: SessionOperation['kind'], amount?: string, signature?: Hex, idleCutoff?: number): Promise<SessionOperation> {
     const operationId = crypto.randomUUID()
     return this.records.update(id, current => {
       live(current)
+      if (idleCutoff !== undefined && (current.lastActivity ?? Infinity) > idleCutoff) fail('channel-active', 409, 'Channel resumed before idle close.')
       if (current.operation) fail('operation-in-progress', 409, 'An on-chain operation requires reconciliation.')
-      const cumulativeAmount = amount ?? current.acceptedCumulative
+      const useSaved = amount === undefined || (kind === 'close' && BigInt(amount) < BigInt(current.spent))
+      const cumulativeAmount = useSaved ? current.acceptedCumulative : amount
       if (kind === 'close' && BigInt(cumulativeAmount) < BigInt(current.spent)) fail('insufficient-balance', 402, 'Close voucher does not cover delivered service.')
       if (kind === 'settle' && BigInt(cumulativeAmount) <= BigInt(current.settledOnChain)) fail('nothing-to-settle', 409, 'No voucher available to settle.')
-      const operation: SessionOperation = { id: operationId, kind, status: 'pending', cumulativeAmount, signature: signature ?? current.signature }
+      const operation: SessionOperation = { id: operationId, kind, status: 'pending', cumulativeAmount, signature: useSaved ? current.signature : signature ?? current.signature }
       return { op: 'set', value: { ...current, operation, closing: kind === 'close' }, result: operation }
     })
   }
@@ -363,33 +504,74 @@ export class SessionManager {
 }
 
 export function session(parameters: SessionParameters): Method.Server<typeof S.method, Pick<S.Request, 'currency' | 'recipient' | 'methodDetails'>> & { manager: SessionManager } {
-  const manager = new SessionManager(parameters)
+  if (parameters.credentialTypes?.includes('permit2')) parameters = { ...parameters, permit2Contract: P.permit2Address(parameters.adapter.chainId, parameters.permit2Contract) }
   const formats = [...(parameters.credentialTypes ?? ['hash'])]
   if (formats.some(f => f !== 'hash') && !parameters.adapter.fund) throw new Error('Sponsored funding requires an adapter.')
   if (formats.includes('permit2') && !parameters.permit2Contract) throw new Error('Configure TRON Permit2 address.')
   if (formats.includes('authorization') && !parameters.authorizationDomain) throw new Error('Configure EIP-3009 token domain.')
-  const configured = Method.toServer<typeof S.method, Pick<S.Request, 'currency' | 'recipient' | 'methodDetails'>>(S.method, {
-    transport: challengeTransport(parameters.store, parameters.maxIssuedChallengesPerBucket),
-    defaults: { currency: P.TokenAddressSchema.parse(parameters.currency), recipient: P.normalizeAddress(parameters.recipient),
-      methodDetails: { chainId: parameters.adapter.chainId, escrowContract: P.normalizeAddress(parameters.adapter.escrowContract),
-        credentialTypes: formats, feePayer: formats.some(f => f !== 'hash'),
-        ...(parameters.permit2Contract ? { permit2Contract: P.normalizeAddress(parameters.permit2Contract) } : {}) } },
-    stableBinding: request => ({ ...request }),
-    async verify({ credential, envelope }) {
-      if (envelope) await assertIssuedChallenge(parameters.store, credential.challenge, parameters.maxIssuedChallengesPerBucket)
-      const request = parseInput(S.RequestSchema, credential.challenge.request, 'session request')
-      const payload = parseInput(S.PayloadSchema, credential.payload, 'session payload')
-      const voucherOnly = payload.action === 'voucher' && envelope?.capturedRequest.method === 'HEAD'
-      const charge = parameters.chargeOnVerify !== false && !voucherOnly
-      let state = await manager.acceptRequest({ ...credential.challenge, request }, payload, credential.source, { requireServiceUnit: charge })
-      // Metered service still consumes its request nonce before the handler runs.
-      // HEAD voucher updates are idempotent management actions and never deliver service.
-      if (!voucherOnly && (payload.action === 'open' || payload.action === 'voucher')) state = await manager.consume(request, payload.channelId, charge ? 1 : 0,
-        `http:${payload.requestAuthorization!.nonce}`, { rejectReplay: true })
+  if (parameters.adapter.canSettle === false || (parameters.adapter.settlementAccount && !P.isSameAddress(parameters.adapter.settlementAccount, parameters.recipient))) throw new Error('Session settlement requires the configured payee or a payee-authorized relayer.')
+  const manager = new SessionManager(parameters)
+  type Context = Method.VerifyContext<typeof S.method>
+  async function preflight({ credential, envelope }: Context, terminal = false) {
+    if (envelope) await checkIssuedChallenge(parameters.store, credential.challenge)
+    const request = parseInput(S.RequestSchema, credential.challenge.request, 'session request')
+    const payload = parseInput(S.PayloadSchema, credential.payload, 'session payload')
+    if (terminal && envelope && payload.action === 'voucher') await manager.limitVoucher(payload.channelId)
+    const voucherOnly = payload.action === 'voucher' && envelope?.capturedRequest.method === 'HEAD'
+    const charge = parameters.chargeOnVerify !== false && !voucherOnly
+    const key = envelope?.capturedRequest.headers.get('Idempotency-Key')
+    if (key != null && (!key.length || key.length > 1024)) throw new InvalidRequestError('Invalid Idempotency-Key.')
+    const billable = !voucherOnly && (payload.action === 'open' || payload.action === 'voucher')
+    const identity = !payload.requestAuthorization && envelope && parameters.authenticateRequest
+      ? await parameters.authenticateRequest(envelope.capturedRequest, { ...credential.challenge, request }) : null
+    const billing = billable ? {
+      cost: charge ? BigInt(request.amount) : 0n, nonceKey: payload.requestAuthorization ? `http:${payload.requestAuthorization.nonce}` : JSON.stringify(['http-payer', identity, credential.challenge.id, key]),
+      operationKey: key ? JSON.stringify(['http-operation', credential.challenge.id, key]) : undefined,
+    } : undefined
+    const execute = await manager.prepare(request, payload, credential.source, { ...credential.challenge, request }, charge, billing, identity ?? undefined)
+    return async () => {
+      const state = await execute()
       return Receipt.from({ method: 'tron', intent: 'session', status: 'success', reference: payload.channelId,
         timestamp: new Date().toISOString(), challengeId: credential.challenge.id, channelId: payload.channelId,
         acceptedCumulative: state.acceptedCumulative, spent: state.spent, chainId: request.methodDetails.chainId,
         ...(state.txHash ? { txHash: state.txHash } : {}) })
+    }
+  }
+  const validated = new WeakMap<Context['credential'], () => Promise<Receipt.Receipt>>()
+  let ready: Promise<void> | undefined
+  const configured = Method.toServer<typeof S.method, Pick<S.Request, 'currency' | 'recipient' | 'methodDetails'>>(S.method, {
+    transport: challengeTransport(parameters.store, parameters.maxIssuedChallengesPerBucket, parameters.adapter.canPayFees),
+    defaults: { currency: P.TokenAddressSchema.parse(parameters.currency), recipient: P.normalizeAddress(parameters.recipient),
+      methodDetails: { chainId: parameters.adapter.chainId, escrowContract: P.normalizeAddress(parameters.adapter.escrowContract),
+        credentialTypes: formats, feePayer: formats.some(f => f !== 'hash'),
+        ...(parameters.permit2Contract ? { permit2Contract: P.normalizeAddress(parameters.permit2Contract) } : {}) } },
+    async request({ request }) {
+      const terms = S.RequestSchema.parse(request)
+      if (!P.isSameAddress(terms.currency, parameters.currency) || !P.isSameAddress(terms.recipient, parameters.recipient) ||
+          terms.methodDetails.chainId !== parameters.adapter.chainId || !P.isSameAddress(terms.methodDetails.escrowContract, parameters.adapter.escrowContract) ||
+          terms.methodDetails.credentialTypes?.some(type => !formats.includes(type))) throw new Error('Session route differs from the configured deployment or capabilities.')
+      if (terms.methodDetails.credentialTypes?.includes('permit2') && (!terms.methodDetails.permit2Contract ||
+          !P.isSameAddress(terms.methodDetails.permit2Contract, parameters.permit2Contract!))) throw new Error('Session route Permit2 configuration mismatch.')
+      await (ready ??= Promise.resolve().then(() => parameters.adapter.checkConfiguration?.(P.TokenAddressSchema.parse(parameters.currency),
+        formats.includes('permit2') ? P.permit2Address(parameters.adapter.chainId, parameters.permit2Contract) : undefined, formats.includes('authorization'))).catch(cause => {
+        ready = undefined
+        throw new Errors.InternalPaymentError({ cause })
+      }))
+      return request
+    },
+    stableBinding: request => ({ ...request }),
+    async validate(context) {
+      const settle = await paymentBoundary(() => preflight(context, context.operation === 'broadcast'))
+      if (context.operation === 'broadcast') validated.set(context.credential, settle)
+      return { challenge: context.credential.challenge, credential: context.credential, request: context.credential.challenge.request,
+        method: 'tron', intent: 'session', details: {} }
+    },
+    async broadcast(context) {
+      return paymentBoundary(async () => {
+        const settle = validated.get(context.credential) ?? await preflight(context, true)
+        validated.delete(context.credential)
+        return settle()
+      })
     },
     respond({ credential, receipt, envelope }) {
       if (credential.payload.action === 'voucher' && envelope?.capturedRequest.method === 'HEAD') return new Response(null)
@@ -398,13 +580,4 @@ export function session(parameters: SessionParameters): Method.Server<typeof S.m
     },
   })
   return Object.assign(configured, { manager })
-}
-
-export function needVoucherEvent(parameters: { channelId: Hex; requiredCumulative: string; acceptedCumulative: string; deposit: string }): string {
-  const data = { channelId: P.Bytes32Schema.parse(parameters.channelId), requiredCumulative: P.Uint128Schema.parse(parameters.requiredCumulative),
-    acceptedCumulative: P.Uint128Schema.parse(parameters.acceptedCumulative), deposit: P.Uint128Schema.parse(parameters.deposit) }
-  return `event: payment-need-voucher\ndata: ${JSON.stringify(data)}\n\n`
-}
-export function receiptEvent(receipt: Receipt.Receipt): string {
-  return `event: payment-receipt\ndata: ${JSON.stringify(receipt)}\n\n`
 }

@@ -31,11 +31,26 @@ export function createChargeAdapter(transport: TronTransport, options: Confirmat
   const inspect = async (request: C.Request, envelope: string, payer: Address) => {
     const tx = await transport.inspectTransaction(envelope, payer)
     const expectedData = encodeFunctionData({ abi: tokenAbi, functionName: 'transfer', args: [request.recipient, BigInt(request.amount)] })
-    if (!P.isSameAddress(tx.to, request.currency) || tx.data.toLowerCase() !== expectedData.toLowerCase()) throw new Error('Signed transaction token, recipient or amount mismatch.')
+    if (!P.isSameAddress(tx.to, request.currency) || tx.data.toLowerCase() !== expectedData.toLowerCase()) throw new Errors.VerificationFailedError({ reason: 'Signed transaction token, recipient or amount mismatch.' })
     return tx
   }
   return {
-    chainId: transport.chainId, ...(transport.payer ? { payer: transport.payer } : {}),
+    chainId: transport.chainId, ...(transport.payer ? { payer: transport.payer, relayer: transport.payer } : {}),
+    ...(transport.canPayFees ? { canPayFees: transport.canPayFees } : {}),
+    ...(transport.checkNetwork ? { checkNetwork: transport.checkNetwork } : {}),
+    canRelay: Boolean(transport.payer),
+    async checkConfiguration(token, authorization) {
+      await transport.checkNetwork?.()
+      await transport.checkToken?.(token, authorization ? 'transfer' : false)
+    },
+    ...(transport.checkSigner ? { checkSigner: transport.checkSigner } : {}),
+    async prepare(challenge, payload, payer) {
+      const call = payload.type === 'transaction' ? undefined : callFor(challenge, payload, payer)
+      const envelope = payload.type === 'transaction' ? payload.signature : await transport.signTransaction(call!.to, call!.data)
+      const tx = payload.type === 'transaction' ? await inspect(challenge.request, envelope, payer) : await transport.inspectTransaction(envelope, P.normalizeAddress(transport.payer!))
+      if (call && (!P.isSameAddress(tx.to, call.to) || tx.data.toLowerCase() !== call.data.toLowerCase())) throw new Error('Relayer transaction differs from the authorized payment.')
+      return { hash: tx.hash, broadcast: () => transport.broadcast(envelope) }
+    },
     ...(transport.signTypedData ? { signTypedData: transport.signTypedData } : {}),
     contractSignature: createContractSignatureVerifier(transport),
     async transactionPayer(envelope) { return (await transport.inspectTransaction(envelope)).from },
@@ -49,7 +64,14 @@ export function createChargeAdapter(transport: TronTransport, options: Confirmat
       return (bitmap & (1n << (nonce & 255n))) !== 0n
     },
     async simulate(challenge, payload, payer) {
-      if (payload.type === 'transaction') { const tx = await inspect(challenge.request, payload.signature, payer); await transport.call(tx.to, tx.data, payer); return }
+      if (payload.type === 'transaction') {
+        const tx = await inspect(challenge.request, payload.signature, payer)
+        if (challenge.expires && tx.expiration !== undefined && tx.expiration > Date.parse(challenge.expires)) throw new Errors.VerificationFailedError({ reason: 'Transaction outlives the challenge.' })
+        await transport.checkReferenceBlock?.(payload.signature)
+        if (transport.checkTransfer && tx.feeLimit !== undefined) await transport.checkTransfer(tx.to, tx.data, payer, tx.feeLimit)
+        else await transport.call(tx.to, tx.data, payer)
+        return
+      }
       const call = callFor(challenge, payload, payer)
       if (!transport.payer) throw new Error('Relayer account required.')
       if (payload.type === 'permit2' && !P.isSameAddress(transport.payer, challenge.request.methodDetails.spender!)) throw new Error('Permit spender must match submitting account.')
@@ -76,9 +98,9 @@ export function createChargeAdapter(transport: TronTransport, options: Confirmat
       catch { throw new Errors.VerificationFailedError({ reason: 'Receipt does not contain every expected token transfer.' }) }
       return { hash, ...(info.blockTimeStamp ? { timestamp: new Date(info.blockTimeStamp).toISOString() } : {}) }
     },
-    async createTransaction(request, broadcast) {
+    async createTransaction(request, broadcast, expires) {
       const data = encodeFunctionData({ abi: tokenAbi, functionName: 'transfer', args: [request.recipient, BigInt(request.amount)] })
-      if (!broadcast) return transport.signTransaction(request.currency, data)
+      if (!broadcast) return transport.signTransaction(request.currency, data, expires)
       const hash = await transport.send(request.currency, data)
       try { await waitForReceipt(transport, hash, options) }
       catch (error) {

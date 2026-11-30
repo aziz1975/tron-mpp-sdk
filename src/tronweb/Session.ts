@@ -67,18 +67,37 @@ export function createSessionAdapter(transport: TronTransport, escrowContract: s
     }
     return { hash }
   }
+  async function readChannel(id: Hex, call: TronTransport['call']) {
+    const result = await call(escrow, encodeFunctionData({ abi: escrowAbi, functionName: 'channels', args: [id] }))
+    const decoded = decodeAbiParameters([{ type: 'address' }, { type: 'address' }, { type: 'address' }, { type: 'address' },
+      { type: 'uint128' }, { type: 'uint128' }, { type: 'uint64' }, { type: 'bool' }], result)
+    if (P.isSameAddress(decoded[0], P.zeroAddress)) return null
+    return { payer: decoded[0], payee: decoded[1], token: decoded[2], authorizedSigner: decoded[3],
+      deposit: decoded[4].toString(), settled: decoded[5].toString(), closeRequestedAt: decoded[6].toString(), finalized: decoded[7] }
+  }
   return {
-    chainId: transport.chainId, escrowContract: escrow,
+    chainId: transport.chainId, escrowContract: escrow, canSettle: Boolean(transport.payer),
+    ...(transport.payer ? { settlementAccount: transport.payer } : {}),
+    ...(transport.canPayFees ? { canPayFees: transport.canPayFees } : {}),
+    async checkConfiguration(currency, permit2, authorization) {
+      await transport.checkToken?.(currency, authorization ? 'receive' : false)
+      await transport.checkNetwork?.()
+      const signatures = ['open(address,address,uint128,bytes32,address)', 'topUp(bytes32,uint128)', 'settle(bytes32,uint128,bytes)', 'close(bytes32,uint128,bytes)']
+      if (permit2) signatures.push('openWithPermit2(address,address,uint128,bytes32,address,address,uint256,uint256,bytes)', 'topUpWithPermit2(bytes32,uint128,address,uint256,uint256,bytes)')
+      if (authorization) signatures.push('openWithAuthorization(address,address,uint128,bytes32,address,address,uint256,uint256,bytes32,bytes)', 'topUpWithAuthorization(bytes32,uint128,address,bytes32,uint256,uint256,bytes32,bytes)')
+      await transport.checkFunctions?.(escrow, signatures)
+      const abi = parseAbi(['function PERMIT2() view returns (address)', 'function allowedTokens(address) view returns (bool)'])
+      const allowed = await transport.call(escrow, encodeFunctionData({ abi, functionName: 'allowedTokens', args: [currency] }))
+      if (!decodeAbiParameters([{ type: 'bool' }], allowed)[0]) throw new Error('Escrow does not allow this currency.')
+      if (permit2) {
+        const deployed = await transport.call(escrow, encodeFunctionData({ abi, functionName: 'PERMIT2' }))
+        if (!P.isSameAddress(decodeAbiParameters([{ type: 'address' }], deployed)[0], permit2)) throw new Error('Escrow Permit2 deployment mismatch.')
+      }
+    },
     transactionStatus: hash => transactionStatus(transport, hash, options),
     async gracePeriod() { return Number(BigInt(await transport.call(escrow, encodeFunctionData({ abi: escrowAbi, functionName: 'CLOSE_GRACE_PERIOD' })))) },
-    async channel(id) {
-      const result = await transport.call(escrow, encodeFunctionData({ abi: escrowAbi, functionName: 'channels', args: [id] }))
-      const decoded = decodeAbiParameters([{ type: 'address' }, { type: 'address' }, { type: 'address' }, { type: 'address' },
-        { type: 'uint128' }, { type: 'uint128' }, { type: 'uint64' }, { type: 'bool' }], result)
-      if (P.isSameAddress(decoded[0], P.zeroAddress)) return null
-      return { payer: decoded[0], payee: decoded[1], token: decoded[2], authorizedSigner: decoded[3],
-        deposit: decoded[4].toString(), settled: decoded[5].toString(), closeRequestedAt: decoded[6].toString(), finalized: decoded[7] }
-    },
+    channel: id => readChannel(id, (to, data) => transport.call(to, data)),
+    ...(transport.confirmedCall && (options.minConfirmations ?? 1) === 1 ? { confirmedChannel: (id: Hex) => readChannel(id, (to, data) => transport.confirmedCall!(to, data)) } : {}),
     async verifyTransaction(hash, action, channelId, amount) {
       const info = await confirm(hash)
       const topic = keccak256(toBytes(action === 'open'

@@ -29,7 +29,7 @@ function fixture(options: Partial<SessionParameters> = {}) {
     close: vi.fn(async (_id, amount) => { chain.finalized = true; chain.settled = amount; return { hash } }),
     settle: vi.fn(async (_id, amount) => { chain.settled = amount; return { hash } }) }
   const store = options.store ?? Store.memory()
-  const parameters = { adapter, currency: token, recipient, store, ...options }
+  const parameters = { verifiedCurrencies: [token], adapter, currency: token, recipient, store, ...options }
   const manager = new SessionManager(parameters)
   const voucher = async (amount = '100'): Promise<Extract<S.Payload, { action: 'voucher' }>> => ({ action: 'voucher', channelId, cumulativeAmount: amount,
     signature: await account.signTypedData(P.voucherTypedData({ chainId, escrowContract: escrow, channelId, cumulativeAmount: amount }) as TypedDataDefinition) })
@@ -321,10 +321,10 @@ describe('adapter submission classification', () => {
     await expect(adapter.close(hash, '1', '0x')).rejects.toMatchObject({ status: 503, hash })
     expect(t.send).toHaveBeenCalledTimes(1)
   })
-  it('requires confirmation depth even for failed receipts', async () => {
+  it('rejects a mined failure immediately at any requested depth', async () => {
     const t = transport()
     t.info = async () => ({ blockNumber: 10, receipt: { result: 'REVERT' } })
-    await expect(waitForReceipt(t, hash, { timeoutMs: 0, minConfirmations: 2 })).rejects.toMatchObject({ status: 503, hash })
+    await expect(waitForReceipt(t, hash, { timeoutMs: 0, minConfirmations: 2 })).rejects.toMatchObject({ status: 409, hash })
     t.blockNumber = async () => 11
     await expect(waitForReceipt(t, hash, { timeoutMs: 0, minConfirmations: 2 })).rejects.toMatchObject({ status: 409 })
     expect(await createSessionAdapter(t, escrow, { minConfirmations: 2 }).transactionStatus!(hash)).toBe('reverted')

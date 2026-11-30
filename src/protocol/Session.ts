@@ -50,10 +50,17 @@ export const PaymentPlanSchema = z.union([
   z.object({ action: z.literal('topUp'), type: z.literal('authorization'), channelId: P.Bytes32Schema, authorization: Authorization, additionalDeposit: P.Uint128Schema, salt: P.Bytes32Schema }),
 ])
 export type PaymentPlan = z.infer<typeof PaymentPlanSchema>
-export type ClientPolicy = { maxCumulativeAmount: string; expires?: string | undefined }
+export type ClientPolicy = { maxDeposit?: string | undefined; maxCumulativeAmount: string; expires?: string | undefined }
 export function assertClientPolicy(plan: PaymentPlan | undefined, policy: ClientPolicy): void {
   const limit = BigInt(P.Uint128Schema.parse(policy.maxCumulativeAmount))
   if (plan && 'cumulativeAmount' in plan && BigInt(plan.cumulativeAmount) > limit) throw new InvalidRequestError('Voucher exceeds client cumulative limit.')
+  if (plan && policy.maxDeposit !== undefined) {
+    const funding = plan.action === 'voucher' ? plan.deposit : plan
+    const amount = funding && ('authorization' in funding
+      ? 'value' in funding.authorization ? funding.authorization.value : funding.authorization.permitted.amount
+      : 'additionalDeposit' in funding ? funding.additionalDeposit : 'deposit' in funding ? funding.deposit : undefined)
+    if (typeof amount === 'string' && BigInt(amount) > BigInt(P.Uint128Schema.parse(policy.maxDeposit))) throw new InvalidRequestError('Deposit exceeds client deposit limit.')
+  }
   if (policy.expires !== undefined && (!Number.isFinite(Date.parse(policy.expires)) || Date.parse(policy.expires) <= Date.now())) throw new InvalidRequestError('Session challenge expired or expiry is invalid.')
 }
 
@@ -74,8 +81,8 @@ const VoucherFields = { ...RequestAuthorizationFields, channelId: P.Bytes32Schem
 export const PayloadSchema = z.union([
   z.object({ ...VoucherFields, action: z.literal('voucher'), deposit: z.optional(FundingSchema) }),
   z.object({ ...VoucherFields, action: z.literal('close') }),
-  z.object({ ...VoucherFields, action: z.literal('open'), type: z.literal('hash'), hash: P.Bytes32Schema, salt: P.Bytes32Schema, authorizedSigner: z.optional(P.AddressSchema) }),
-  z.object({ ...RequestAuthorizationFields, action: z.literal('topUp'), type: z.literal('hash'), channelId: P.Bytes32Schema, hash: P.Bytes32Schema, additionalDeposit: P.Uint128Schema }),
+  z.object({ ...VoucherFields, action: z.literal('open'), type: z.literal('hash'), hash: P.TransactionIdSchema, salt: P.Bytes32Schema, authorizedSigner: z.optional(P.AddressSchema) }),
+  z.object({ ...RequestAuthorizationFields, action: z.literal('topUp'), type: z.literal('hash'), channelId: P.Bytes32Schema, hash: P.TransactionIdSchema, additionalDeposit: P.Uint128Schema }),
   z.object({ ...RequestAuthorizationFields, action: z.literal('open'), type: z.literal('permit2'), channelId: P.Bytes32Schema, authorization: Permit,
     signature: P.ContractSignatureSchema, voucherSignature: P.ContractSignatureSchema, cumulativeAmount: P.Uint128Schema, salt: P.Bytes32Schema, authorizedSigner: z.optional(P.AddressSchema) }),
   z.object({ ...RequestAuthorizationFields, action: z.literal('open'), type: z.literal('authorization'), channelId: P.Bytes32Schema, authorization: Authorization,
@@ -103,6 +110,10 @@ export type Channel = {
 export type Adapter = {
   chainId: number
   escrowContract: string
+  settlementAccount?: string
+  canSettle?: boolean
+  canPayFees?: () => Promise<boolean>
+  checkConfiguration?: (currency: Address, permit2?: Address, authorization?: boolean) => Promise<void>
   /** Must query the deployed contract; minimum permitted grace period is 900 seconds. */
   gracePeriod: () => Promise<number>
   channel: (id: Hex) => Promise<Channel | null>
@@ -122,6 +133,10 @@ export type Adapter = {
 export type Wallet = {
   adapter: Pick<Adapter, 'chainId' | 'escrowContract' | 'channel'>
   payer?: string | undefined
+  close?: (channelId: Hex, cumulativeAmount: string) => Promise<Payload>
+  requestClose?: (channelId: Hex) => Promise<Hex>
+  withdraw?: (channelId: Hex) => Promise<Hex>
+  cleanup?: () => void | Promise<void>
   /** Sign the off-chain SessionRequest proof using the voucher signer, or funder for top-ups. */
   signRequest: (data: P.TypedData, action: Payload['action']) => Promise<Hex>
   /** Execute exactly this validated unsigned plan; enforce policy before signing or funding. */

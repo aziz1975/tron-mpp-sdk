@@ -17,19 +17,19 @@ Ethereum RLP transactions and ERC-4337 entry points are not implemented.
 | Mechanism | Implementation |
 | --- | --- |
 | Shared MPP HTTP challenge, credential, retry and receipt | `mppx`; authenticated challenges, route binding, and persisted issued auth-params |
-| Address comparison | Decoded 20-byte value; accepts Base58Check, TRON `41...`, and `0x...`; new requests normalize to checksummed `0x...` |
+| Address comparison | Decoded 20-byte values internally. Charge challenges and signed authorization payloads use Base58Check on the wire. |
 | Chain/domain separation | Numeric TRON chain ID; explicit contract addresses; TIP-712 interoperable typed data |
 | `charge/permit2` | Explicit deployed TRON Permit2 and submitting spender; prior token approval; single/batch witness transfers and ordered splits |
 | `charge/authorization` | Opt-in, only for a token configured with its actual EIP-3009 domain and entry point |
-| `charge/transaction` | Client signs a TRON transaction; server validates its protobuf/JSON consistency, signature, owner, token and exact calldata before broadcasting |
+| `charge/transaction` | Client signs a TRON protobuf transaction. Server checks its raw data hash, current account permissions, expiration, token and exact calldata. |
 | `charge/hash` | Client broadcasts with explicit opt-in. The server authorizes the hash for an order and verifies the payer and token events. |
 | `session` core | Open, topUp, cumulative vouchers, settle, cooperative close, requestClose and withdraw |
 | Session sponsored deposits | Permit2 witness or token-native `receiveWithAuthorization(bytes signature)` |
 | Session relayed settle/close | Separate typed payee authorization plus voucher, shared nonce used-set |
 | Delegation and contract wallets | `authorizedSigner`; canonical EOA signatures; ERC-1271 verification for vouchers and Permit2 |
-| HTTP session authentication | Separate `SessionRequest` typed proof bound to the challenge, payload and a unique request nonce |
+| HTTP session authentication | Challenge-bound `SessionRequest` signatures or an application-authenticated payer identity |
 | Durable accounting | Atomic `Store.update`; accepted cumulative amount, spent and settled totals; request idempotency keys |
-| Streaming primitives | `manager.consume`, `needVoucherEvent`, `receiptEvent`; application owns the streaming loop |
+| Streaming primitives | `manager.stream` meters SSE frames, replaces an active stream and emits a final receipt |
 | Settlement evidence | Successful mined receipt, configurable confirmation depth, exact token transfers and escrow events |
 
 There is no
@@ -118,7 +118,7 @@ Client selection follows the server's preference order, intersected with wallet
 capabilities and optional local `credentialTypes`. The user must approve the
 configured TRON Permit2 contract separately before Permit2 payments. The SDK never
 creates an unlimited approval automatically. The server defaults to
-`['transaction']`. To use hash charges, include `'hash'` in `credentialTypes` on
+`['transaction']`, adding hash when an order authorizer is supplied. To use hash charges, include `'hash'` in `credentialTypes` on
 both sides and configure the server's `authorizeHash({ challenge, hash, capturedRequest })`
 callback. Use the authenticated caller and your order records to verify that the
 hash belongs to the challenged order, then return the expected wallet address or
@@ -128,16 +128,11 @@ with the authenticated wallet. For HTTP integrations, `capturedRequest` supplies
 request's headers and URL for application authentication. Use a shared persistent
 atomic store to keep transaction replay protection across server instances or restarts.
 
-TRON `transaction.signature` is a serialized signed TRON transaction JSON envelope,
-not an Ethereum RLP string. `hash` is always `0x` followed by 32 bytes, even though
-TRON's native APIs usually return unprefixed transaction IDs.
+The transaction credential carries hex-encoded signed protobuf bytes. Transaction IDs accept 32-byte hex with or without a `0x` prefix. The SDK emits decimal payer DIDs and accepts the historical hexadecimal chain reference. Permit2 requires a payer DID. Hash charges use the identity returned by the order authorizer even when a credential omits its payer DID.
 
-Charge credentials may omit `source`. The server recovers an EOA Permit2 signer,
-uses and verifies EIP-3009 `from`, or recovers a signed transaction's owner. Hash
-mode checks the successful receipt's token, recipient and amount without requiring
-a sender when `source` is absent. A supplied source must match the signer or token
-event sender. Contract-wallet Permit2 credentials must identify the wallet through
-`source` because its address cannot be recovered from an ERC-1271 signature.
+The built-in transport checks the endpoint's genesis block and the currency contract before offering a charge. Permit2 defaults to the published mainnet or Nile deployment when `permit2.spender` is configured. Set `permit2.address` on both sides for a private deployment. The default confirmation policy uses the first included successful transaction. Use `createChargeAdapter(transport, { solidified: true })` to require the solidity node's receipt.
+
+Server-broadcast charge adapters must implement `prepare(challenge, payload, payer)`. It signs or inspects the transaction and returns its hash and a `broadcast()` function. The server reserves the challenge and proof and saves the transaction ID before invoking that function. Supply an atomic server store explicitly. Hash clients can share `paymentStore` across restarts and recover an operation by its merchant order ID (`externalId`), or by challenge ID when no order ID is available.
 
 Charge credential rejections return HTTP 402, a fresh `WWW-Authenticate: Payment`
 challenge, and the standard `malformed-credential`, `invalid-challenge`, or
@@ -161,7 +156,9 @@ deployment, but a deployment on Nile/Shasta must be configured independently.
 import { Mppx, tron, Store } from '@trondao/tron-mpp-sdk/server'
 import { createSessionAdapter } from '@trondao/tron-mpp-sdk/tronweb'
 
+// Deployment addresses audited for exact transfers and non-rebasing balances.
 const sessionMethod = tron.session({
+  verifiedCurrencies: verifiedExactTransferTokens,
   adapter: createSessionAdapter(serverTransport, escrowAddress),
   currency: tokenAddress,
   recipient: serverPayeeAddress,
@@ -182,36 +179,11 @@ credit, and returns an empty response with a `Payment-Receipt` header. It works
 even when existing voucher credit is exhausted. TopUp/close are also management
 actions and return a receipt without running the protected handler.
 
-For a metered stream, set `chargeOnVerify: false` and pass the streaming response
-to `result.withReceipt(response)`. Open/voucher service requests still run the
-handler and consume their signed nonce once, with no automatic debit. The
-application uses `sessionMethod.manager.consume(request, channelId, units,
-idempotencyKey)` before delivering each paid chunk. Always provide unit count and
-an application-controlled idempotency key consistently. The HTTP integration
-rejects duplicate service credentials before granting another handler execution.
-Control-only handlers using `chargeOnVerify: false` must supply their own response.
-The client-supplied
-`Idempotency-Key` header is not used for payment deduplication: fresh signed
-requests are charged separately even when that header is reused. Applications
-requiring business-operation idempotency must cache their results or reject
-duplicates before invoking the paid operation. Helpers `needVoucherEvent` and `receiptEvent`
-format SSE events; the application must stop delivery when authorization is
-insufficient and emit the final receipt. Reuse the initial receipt headers for
-streaming responses.
+For a metered SSE route, set `chargeOnVerify: false`. After the HTTP payment succeeds, return the response from `manager.stream(challenge, channelId, frames)`. The `frames(signal)` callback returns an async iterable of complete SSE frames. Each frame costs one unit. The response carries an initial receipt, stops on exhausted credit, emits `payment-need-voucher` with the required cumulative amount, and ends with `payment-receipt`. A replacement stream takes ownership of the channel. Use the supplied abort signal to cancel upstream work. Custom transports can still call `manager.consume` directly.
 
-`needVoucherEvent` takes all four required fields, with amounts in atomic units:
+For a paid open or voucher, billing records both the signed nonce and the operation identified by the challenge and `Idempotency-Key`. A duplicate returns HTTP 409 and leaves the debit and handler execution count unchanged. Cache the application response when callers need to retrieve the original result.
 
-```ts
-yield needVoucherEvent({
-  channelId,
-  requiredCumulative: (BigInt(state.spent) + nextChunkCost).toString(),
-  acceptedCumulative: state.acceptedCumulative,
-  deposit: state.deposit,
-})
-```
-
-The final `receiptEvent` must include updated accounting from the end of the
-stream; the initial response receipt describes accounting at the start.
+Enable `maintenance: { intervalMs, idleTimeoutMs, onError }` on the server session factory to monitor active channels. The watcher tracks channels in the shared store, settles during forced-close grace periods and cooperatively closes idle channels after the configured timeout. Omit `idleTimeoutMs` to monitor only forced closes. Call `manager.cleanup()` when shutting down the worker.
 
 Each idempotency key has a separate durable record. The channel record holds only
 constant-size accounting and a write-ahead marker, so interrupted marker writes
@@ -262,9 +234,11 @@ client.onCredentialCreated(({ credential }) => {
 const { fetch } = client
 ```
 
+When `preparePayment` is omitted, the SDK plans an opening or the next cumulative voucher using the unit price, voucher delta and deposit cap. Pass successful responses to `sessionMethod.recordReceipt(response, challenge)` and supply a shared `receiptStore` to continue from the acknowledged amount after restart. An automatic client-broadcast top-up returns a management receipt before the next voucher request. A server-funded top-up can accompany the voucher. `sessionMethod.updateVoucher(url, challenge, controlFetch)` sends a HEAD update independently of an active content reader. Supply a separate connection pool in `controlFetch` when the HTTP client cannot multiplex requests.
+
 The required `recipients` allowlist is checked before payment preparation, signing,
 or funding. `preparePayment` must only choose an unsigned `Session.PaymentPlan`; it must not
-sign, approve, or broadcast. The SDK validates the plan and `maxCumulativeAmount`
+sign, approve, or broadcast. The SDK validates the plan, `maxDeposit` (defaulting to the cumulative limit) and `maxCumulativeAmount`
 before calling `wallet.createPayload`. The supplied wallet enforces the same
 policy before signing or funding and rechecks expiry after asynchronous work.
 Custom wallets must implement `Session.Wallet` and execute exactly the approved
@@ -272,7 +246,7 @@ plan, including `signRequest(data, action)` for HTTP request authentication.
 Low-level `wallet.open`, `topUp`, `voucher`, `close`, and `signVoucher` calls
 remain explicit application operations outside the configured client policy.
 
-HTTP session payloads require `requestAuthorization: { nonce, signature }`.
+By default the HTTP server checks `requestAuthorization: { nonce, signature }`. An application with its own authenticated wallet sessions can supply `authenticateRequest(capturedRequest, challenge)` and return the authenticated wallet address. This permits draft credentials without the extra signature. The callback must derive identity from trusted authentication.
 The `SessionRequest` typed data uses the escrow's existing domain, with separate
 fields for the canonical challenge hash, channel ID, canonical payload hash and
 a random bytes32 nonce. It cannot be substituted with a `Voucher` signature.
@@ -287,14 +261,13 @@ verified through the configured adapter.
 manual HTTP credentials, call `authorizeSessionRequest(challenge, payload,
 signTypedData)` from `@trondao/tron-mpp-sdk/client`, then serialize the returned payload.
 Retries of a service credential that already succeeded are rejected; the SDK
-does not cache protected-handler responses. A new signed nonce authorizes a new
-billable request, subject to the accepted voucher's remaining credit.
+does not cache protected-handler responses. A fresh nonce can authorize another billable operation when the challenge and idempotency key identify a new request.
 
 For existing channels, the client queries the bound wallet's adapter before
 signing. It verifies the payer, payee, token, active state and cumulative deposit
 bounds, including any planned funding increase. Settlement transfers accepted
 funds to the merchant; unused prepaid service credit remains available. The client
-does not subtract on-chain settlement from service credit. Only the server's
+checks that deposit minus settlement covers a unit before resuming a server-proposed channel. The server's
 `acceptedCumulative - spent` accounting determines whether another unit is paid.
 Management top-ups and closes may operate on an exhausted channel. Prepared
 updates must match an advertised resume channel.
@@ -419,8 +392,7 @@ Call `sessionMethod.manager.reconcile(channelId)` to inspect an uncertain close 
 settlement without broadcasting again. A known transaction hash confirmed successful
 or reverted by `transactionStatus` resolves the operation. An adapter may also
 implement `confirmedChannel`, returning only a snapshot at its required confirmation
-depth, to reconcile hashless operations and forced withdrawals. The built-in adapter
-does not provide confirmed channel snapshots, so forced withdrawals and hashless
+depth, to reconcile hashless operations and forced withdrawals. The built-in transport supplies solidified snapshots at the default depth. With a custom depth policy, forced withdrawals and hashless
 operations require an adapter with that capability for automatic reconciliation.
 An open channel alone does not prove that an outstanding transaction failed.
 Custom adapters must report both transaction success and failure only at the
@@ -464,14 +436,7 @@ retains raw constant-call revert bytes that TronWeb's builder would discard.
 
 ### Upgrading existing integrations
 
-Upgrade session clients and servers together. HTTP credentials without
-`requestAuthorization` are now rejected, even when their voucher is valid.
-The built-in wallet supplies request signing; custom `Session.Wallet`
-implementations must add `signRequest(data, action)`. Manual HTTP integrations
-must use `authorizeSessionRequest` or construct the equivalent typed proof.
-Preserve session stores and request records during upgrades. HTTP billing no
-longer uses `Idempotency-Key`; a successful service credential cannot be replayed
-to run the handler again. Use application response caching for business retries.
+Upgrade charge clients and servers together for the protobuf wire encoding. Preserve the charge journals, session stores and request records. The HTTP session integration accepts a signed request proof or an authenticated application identity. A duplicate nonce or a retry of the same challenge and idempotency key cannot authorize a second service debit.
 
 Use `tron.charge` and `tron.session` with a configured adapter. Charge setup takes
 `chainId`, `currency` (the TRC-20 contract) and `recipient`. Amounts are atomic

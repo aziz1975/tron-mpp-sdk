@@ -2,8 +2,9 @@ import { Errors, Method, PaymentRequest, Receipt, Store, z } from 'mppx'
 import { keccak256, toBytes, type Address, type Hex } from 'viem'
 import * as C from '../protocol/Charge.js'
 import * as P from '../protocol/Primitives.js'
-import { paymentBoundary, TransactionNotSubmittedError, TransactionOutcomeUnknownError, TransactionRevertedError } from '../protocol/Errors.js'
-import { assertIssuedChallenge, challengeTransport } from './Challenges.js'
+import { ContractCallRevertedError, paymentBoundary, TransactionNotSubmittedError, TransactionOutcomeUnknownError, TransactionRevertedError } from '../protocol/Errors.js'
+import { ChargeReservations } from './ChargeReservations.js'
+import { checkIssuedChallenge, challengeTransport } from './Challenges.js'
 
 export type HashChargeContext = {
   challenge: C.Challenge
@@ -19,9 +20,10 @@ export type ChargeParameters = {
   credentialTypes?: readonly C.CredentialType[]
   /** Authenticate the caller and bind this hash to the application's order. Return the expected payer, or null to reject. */
   authorizeHash?: (context: HashChargeContext) => string | null | Promise<string | null>
-  permit2?: { address: string; spender: string }
+  permit2?: { address?: string; spender: string }
   authorizationDomain?: P.AuthorizationDomain
-  store?: Store.AtomicStore
+  store: Store.AtomicStore
+  maxRelayAttemptsPerMinute?: number
   /** Maximum live challenges per each of 256 storage buckets. Default: 64. */
   maxIssuedChallengesPerBucket?: number
 }
@@ -42,22 +44,39 @@ function readJournal(value: unknown): Journal {
   if (!result.success) throw new Errors.InternalPaymentError({ cause: result.error })
   return result.data
 }
+class RelayRateLimitError extends Errors.PaymentError {
+  constructor() { super('Relayer attempt limit reached.') }
+  readonly type = 'https://paymentauth.org/problems/rate-limited'
+  readonly title = 'Too Many Requests'
+  override readonly status = 429
+}
 const rejected = (reason: string) => new Errors.VerificationFailedError({ reason })
 
 export function charge(parameters: ChargeParameters): ChargeMethod {
   const adapter = parameters.adapter
   if (adapter.chainId !== parameters.chainId) throw new Error('Adapter chainId mismatch.')
-  const credentialTypes = [...(parameters.credentialTypes ?? ['transaction'])]
+  const credentialTypes = [...(parameters.credentialTypes ?? (parameters.authorizeHash ? ['transaction', 'hash'] as const : ['transaction'] as const))]
+  credentialTypes.sort((a, b) => Number(b === 'permit2') - Number(a === 'permit2'))
+  if (!credentialTypes.length || credentialTypes.some(t => !C.CredentialTypeSchema.safeParse(t).success)) throw new Error('Invalid charge credential types.')
+  if (credentialTypes.some(t => t !== 'hash') && !adapter.prepare) throw new Error('Server-broadcast charges require an adapter that prepares the signed transaction and its hash before broadcast.')
+  const attemptLimit = parameters.maxRelayAttemptsPerMinute ?? 60
+  if (!Number.isSafeInteger(attemptLimit) || attemptLimit < 1) throw new RangeError('Invalid relayer attempt limit.')
   const authorizeHash = parameters.authorizeHash
   if (credentialTypes.includes('hash') && typeof authorizeHash !== 'function') throw new Error('Configure authorizeHash to authenticate hash charges and bind them to an order.')
   if (credentialTypes.includes('permit2') && !parameters.permit2) throw new Error('Configure a TRON Permit2 contract and spender.')
   if (credentialTypes.includes('authorization') && !parameters.authorizationDomain) throw new Error('Configure the EIP-3009 token domain.')
-  const store = parameters.store ?? Store.memory()
-  if (typeof store.update !== 'function') throw new Error('An atomic replay store is required.')
+  const serverPaid = credentialTypes.some(t => t === 'permit2' || t === 'authorization')
+  const relayer = adapter.relayer ?? adapter.payer
+  if (serverPaid && (adapter.canRelay === false || !relayer || !adapter.checkSigner)) throw new Error('Server-paid charges require a relayer and current account permission checks.')
+  if (serverPaid) P.TokenAddressSchema.parse(relayer)
+  if (credentialTypes.includes('permit2') && !P.isSameAddress(relayer!, parameters.permit2!.spender)) throw new Error('Permit2 spender must match the submitting account.')
+  const store = parameters.store
+  if (typeof store?.update !== 'function') throw new Error('An atomic replay store is required.')
+  const admission = new ChargeReservations(store, adapter.chainId)
   const defaults = {
     currency: P.TokenAddressSchema.parse(parameters.currency), recipient: P.normalizeAddress(parameters.recipient),
     methodDetails: { chainId: parameters.chainId, credentialTypes,
-      ...(parameters.permit2 ? { permit2Address: P.normalizeAddress(parameters.permit2.address), spender: P.normalizeAddress(parameters.permit2.spender) } : {}) },
+      ...(parameters.permit2 ? { permit2Address: P.permit2Address(adapter.chainId, parameters.permit2.address), spender: P.normalizeAddress(parameters.permit2.spender) } : {}) },
   }
   const journalKey = (id: string) => `tron:charge:challenge:${adapter.chainId}:${id}`
   const transactionKey = (hash: Hex) => `tron:charge:transaction:${adapter.chainId}:${hash}`
@@ -114,101 +133,175 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
     if (!settled) throw rejected('Challenge already used or settlement completed concurrently.')
     return receipt
   }
-  const method = Method.toServer<typeof C.method, Defaults>(C.method, {
-    defaults,
-    transport: challengeTransport(store, parameters.maxIssuedChallengesPerBucket),
-    stableBinding: request => ({ amount: request.amount, currency: request.currency, recipient: request.recipient,
-      externalId: request.externalId ?? '', methodDetails: request.methodDetails }),
-    async verify({ credential, envelope }) {
-      let paymentReserved = false
-      try {
-        if (envelope) await paymentBoundary(() => assertIssuedChallenge(store, credential.challenge, parameters.maxIssuedChallengesPerBucket))
-        const request = C.RequestSchema.parse(credential.challenge.request)
-        const parsedPayload = C.PayloadSchema.safeParse(credential.payload)
-        if (!parsedPayload.success) throw new Errors.MalformedCredentialError({ reason: 'Malformed payment payload' })
-        const payload = parsedPayload.data
-        const challenge = { ...credential.challenge, request }
-        const key = journalKey(challenge.id)
-        assertTerms(request)
-        C.assertType(request, payload.type)
-        if (!credentialTypes.includes(payload.type)) throw new Error('Unconfigured credential type.')
-        if (payload.type === 'permit2' && (!parameters.permit2 || !request.methodDetails.permit2Address || !request.methodDetails.spender ||
-            !P.isSameAddress(request.methodDetails.permit2Address, parameters.permit2.address) || !P.isSameAddress(request.methodDetails.spender, parameters.permit2.spender))) throw new Error('Untrusted Permit2 contract or spender.')
-        const saved = await paymentBoundary(() => store.get(key))
-        const previous = saved === null ? undefined : readJournal(saved)
-        // Hash credentials need an independently authenticated payer from the application.
-        let payer: Address | undefined
-        if (payload.type === 'hash') {
-          C.assertChallengeActive(challenge)
-          const authorizedPayer = await paymentBoundary(async () => authorizeHash!({ challenge: structuredClone(challenge), hash: payload.hash, capturedRequest: envelope?.capturedRequest }))
-          if (!authorizedPayer) throw rejected('Transaction is not authorized for this order.')
-          payer = await paymentBoundary(async () => P.AddressSchema.parse(authorizedPayer))
-          if (credential.source !== undefined && P.parseSource(credential.source, adapter.chainId) !== payer) throw rejected('Hash charge payer mismatch.')
-        } else if (credential.source !== undefined) payer = P.parseSource(credential.source, adapter.chainId)
-        else if (previous?.payer) payer = previous.payer
-        else if (payload.type === 'authorization') payer = payload.from
-        else if (payload.type === 'permit2') payer = await P.recoverSigner(C.permitTypedData(challenge, payload), payload.signature)
-        else if (payload.type === 'transaction') {
-          if (!adapter.transactionPayer) throw new Error('Adapter must recover the transaction owner when source is omitted.')
-          payer = await adapter.transactionPayer(payload.signature)
-        }
-        const binding = keccak256(toBytes(PaymentRequest.serialize({
-          id: challenge.id, realm: challenge.realm, expires: challenge.expires ?? '', request, payload, payer: payer ?? '',
-        })))
-        if (previous) {
-          if (previous.binding !== binding) throw rejected('Payment credential does not match the reserved charge.')
-          if (previous.status === 'settled') throw rejected('Challenge already used.')
-          if (previous.status === 'failed') throw rejected(previous.failure ?? 'Charge verification failed.')
-          if (previous.status === 'pending') throw new TransactionOutcomeUnknownError()
-          // Terms/signature were validated before this exact credential was
-          // reserved. Do not recheck consumed nonces, balance, or simulate it.
-          paymentReserved = true
-          return await finish(key, previous)
-        }
-        if (payload.type === 'hash' && await paymentBoundary(() => store.get(transactionKey(payload.hash))) !== null) throw rejected('Transaction has already been consumed.')
-        await C.validatePayload({ challenge, payload, payer, authorizationDomain: parameters.authorizationDomain, contractSignature: adapter.contractSignature })
-        if (payload.type === 'permit2' || payload.type === 'authorization') {
-          const state = await adapter.tokenState(request.currency, payer!, request.methodDetails.permit2Address)
-          if (state.balance < BigInt(request.amount)) throw new Error('Insufficient token balance.')
-          if (payload.type === 'permit2' && (state.allowance < BigInt(request.amount) ||
-              await adapter.nonceUsed(request.methodDetails.permit2Address!, payer!, BigInt(payload.permit.nonce)))) throw new Error('Insufficient approval or used nonce.')
-        }
-        if (payload.type !== 'hash') await adapter.simulate(challenge, payload, payer!)
-        // A rejected hash must not consume its challenge; this path cannot broadcast.
-        const verifiedHash = payload.type === 'hash' ? await adapter.verify(payload.hash, request, payer) : undefined
+  let ready: Promise<void> | undefined
+  const checkConfiguration = () => ready ??= Promise.resolve().then(() => adapter.checkConfiguration?.(defaults.currency, credentialTypes.includes('authorization'))).catch(error => {
+    ready = undefined
+    throw new Errors.InternalPaymentError({ cause: error })
+  })
+  type Context = Method.VerifyContext<typeof C.method>
+  type Settle = () => Promise<Receipt.Receipt>
+  async function preflight({ credential, envelope }: Context, terminal = false): Promise<Settle> {
+    try {
+      if (envelope) await paymentBoundary(() => checkIssuedChallenge(store, credential.challenge))
+      const request = C.RequestSchema.parse(credential.challenge.request)
+      const parsedPayload = C.PayloadSchema.safeParse(credential.payload)
+      if (!parsedPayload.success) throw new Errors.MalformedCredentialError({ reason: 'Malformed payment payload' })
+      const payload = parsedPayload.data
+      const challenge = { ...credential.challenge, request }
+      const key = journalKey(challenge.id)
+      assertTerms(request)
+      C.assertType(request, payload.type)
+      if (!credentialTypes.includes(payload.type)) throw new Error('Unconfigured credential type.')
+      if (payload.type === 'permit2' && (!parameters.permit2 || !request.methodDetails.permit2Address || !request.methodDetails.spender ||
+          !P.isSameAddress(request.methodDetails.permit2Address, P.permit2Address(adapter.chainId, parameters.permit2.address)) || !P.isSameAddress(request.methodDetails.spender, parameters.permit2.spender))) throw new Error('Untrusted Permit2 contract or spender.')
+      await checkConfiguration()
+      const saved = await paymentBoundary(() => store.get(key))
+      const previous = saved === null ? undefined : readJournal(saved)
+      // Hash credentials need an independently authenticated payer from the application.
+      let payer: Address | undefined
+      if (payload.type === 'permit2' && !credential.source) throw rejected('Permit2 requires a payer source.')
+      if (payload.type === 'hash') {
         C.assertChallengeActive(challenge)
+        const authorizedPayer = await paymentBoundary(async () => authorizeHash!({ challenge: structuredClone(challenge), hash: payload.hash, capturedRequest: envelope?.capturedRequest }))
+        if (!authorizedPayer) throw rejected('Transaction is not authorized for this order.')
+        payer = await paymentBoundary(async () => P.AddressSchema.parse(authorizedPayer))
+        if (credential.source !== undefined && P.parseSource(credential.source, adapter.chainId) !== payer) throw rejected('Hash charge payer mismatch.')
+      } else if (credential.source !== undefined) payer = P.parseSource(credential.source, adapter.chainId)
+      else if (previous?.payer) payer = previous.payer
+      else if (payload.type === 'authorization') payer = payload.from
+      else if (payload.type === 'transaction') {
+        if (!adapter.transactionPayer) throw new Error('Adapter must recover the transaction owner when source is omitted.')
+        payer = await paymentBoundary(() => adapter.transactionPayer!(payload.signature))
+      }
+      const binding = keccak256(toBytes(PaymentRequest.serialize({
+        id: challenge.id, realm: challenge.realm, expires: challenge.expires ?? '', request, payload, payer: payer ?? '',
+      })))
+      if (previous) {
+        if (previous.binding !== binding) throw rejected('Payment credential does not match the reserved charge.')
+        if (previous.status === 'settled') throw rejected('Challenge already used.')
+        if (previous.status === 'failed') throw rejected(previous.failure ?? 'Charge verification failed.')
+        if (previous.status === 'pending') throw new TransactionOutcomeUnknownError()
+        // Terms/signature were validated before this exact credential was
+        // reserved. Do not recheck consumed nonces, balance, or simulate it.
+        return () => paymentBoundary(() => finish(key, previous))
+      }
+      if (payload.type === 'hash' && await paymentBoundary(() => store.get(transactionKey(payload.hash))) !== null) throw rejected('Transaction has already been consumed.')
+      await C.validatePayload({ challenge, payload, payer, authorizationDomain: parameters.authorizationDomain, contractSignature: adapter.contractSignature })
+      if (payload.type === 'permit2' || payload.type === 'authorization') {
+        await paymentBoundary(() => adapter.checkSigner!(payer!))
+        if (terminal) {
+          const minute = Math.floor(Date.now() / 60_000)
+          const allowed = await paymentBoundary(() => store.update(`tron:charge:attempts:${adapter.chainId}:${payer}`, raw => {
+            const previous = raw as { minute: number; count: number } | null
+            const count = previous?.minute === minute ? previous.count + 1 : 1
+            return count <= attemptLimit ? { op: 'set', value: { minute, count }, result: true } : { op: 'noop', result: false }
+          }))
+          if (!allowed) throw new RelayRateLimitError()
+        }
+        const state = await paymentBoundary(() => adapter.tokenState(request.currency, payer!, request.methodDetails.permit2Address))
+        if (state.balance < BigInt(request.amount)) throw new Error('Insufficient token balance.')
+        if (payload.type === 'permit2' && (state.allowance < BigInt(request.amount) ||
+            await paymentBoundary(() => adapter.nonceUsed(request.methodDetails.permit2Address!, payer!, BigInt(payload.permit.nonce))))) throw new Error('Insufficient approval or used nonce.')
+      }
+      if (payload.type !== 'hash') await paymentBoundary(async () => {
+        try { await adapter.simulate(challenge, payload, payer!) }
+        catch (error) {
+          if (error instanceof ContractCallRevertedError) throw rejected('Token transfer simulation reverted.')
+          throw error
+        }
+      })
+      // A rejected hash must not consume its challenge; this path cannot broadcast.
+      const verifiedHash = payload.type === 'hash' ? await paymentBoundary(() => adapter.verify(payload.hash, request, payer)) : undefined
+      C.assertChallengeActive(challenge)
+      return async () => paymentBoundary(async () => {
+        C.assertChallengeActive(challenge)
+        const prepared = payload.type === 'hash' ? undefined : await adapter.prepare!(challenge, payload, payer!)
+        const knownHash = P.TransactionIdSchema.parse(payload.type === 'hash' ? payload.hash : prepared!.hash)
+        const proofKeys = [transactionKey(knownHash)]
+        if (payload.type === 'authorization' || payload.type === 'permit2') {
+          const contract = payload.type === 'permit2' ? request.methodDetails.permit2Address : request.currency
+          const nonce = payload.type === 'permit2' ? payload.permit.nonce : payload.nonce
+          proofKeys.push(`tron:charge:${adapter.chainId}:${payload.type}:${contract}:${payer}:${nonce}`)
+        }
         const journal: Journal = { version: 1, status: 'pending', binding,
           challenge: { id: challenge.id, realm: challenge.realm, request, ...(challenge.expires ? { expires: challenge.expires } : {}) },
           ...(payer ? { payer } : {}) }
-        const reserved = await paymentBoundary(() => store.update(key, current => current === null
-          ? { op: 'set', value: journal, result: true }
-          : { op: 'noop', result: false }))
-        if (!reserved) throw new TransactionOutcomeUnknownError()
-        paymentReserved = true
-        // Preserve known hashes on ambiguous submission errors, and only release
-        // a reservation when the transport proves no transaction was submitted.
-        let hash: Hex
-        try { hash = payload.type === 'hash' ? payload.hash : P.Bytes32Schema.parse(await adapter.submit(challenge, payload, payer!)) }
-        catch (error) {
-          if (error instanceof TransactionNotSubmittedError) {
-            await store.update(key, value => {
-              const current = readJournal(value)
-              return current.binding === binding && current.status === 'pending'
-                ? { op: 'delete', result: undefined } : { op: 'noop', result: undefined }
+        const unlock = await admission.acquire([key, ...proofKeys], challenge.expires)
+        try {
+          const reserved = await paymentBoundary(() => store.update(key, current => current === null
+            ? { op: 'set', value: journal, result: true }
+            : { op: 'noop', result: false }))
+          if (!reserved) throw new TransactionOutcomeUnknownError()
+          const owned: string[] = []
+          const release = async () => {
+            const released = await store.update(key, raw => {
+              if (!raw) return { op: 'noop', result: false }
+              const record = readJournal(raw)
+              return record.binding === binding && (record.status === 'pending' || record.status === 'submitted')
+                ? { op: 'delete', result: true } : { op: 'noop', result: false }
             })
-            throw error
+            if (!released) return
+            for (const proof of owned) await store.update(proof, raw => (raw as { binding?: string } | null)?.binding === binding
+              ? { op: 'delete', result: undefined } : { op: 'noop', result: undefined })
           }
-          if (error instanceof TransactionOutcomeUnknownError && error.hash) await markSubmitted(key, binding, P.Bytes32Schema.parse(error.hash))
-          throw error instanceof TransactionOutcomeUnknownError ? error : new TransactionOutcomeUnknownError(undefined, error)
-        }
-        await markSubmitted(key, binding, hash)
-        return await finish(key, { ...journal, status: 'submitted', hash }, verifiedHash)
-      } catch (error) {
-        if (error instanceof TransactionRevertedError) throw rejected('Charge transaction reverted.')
-        if (error instanceof Errors.PaymentError) throw error
-        if (paymentReserved) throw new Errors.InternalPaymentError({ cause: error })
-        throw new Errors.VerificationFailedError({ reason: error instanceof Error ? error.message : 'Invalid TRON credential' })
-      }
+          for (const proof of proofKeys) {
+            const claimed = await store.update(proof, raw => raw === null
+              ? { op: 'set', value: { binding, challengeId: challenge.id }, result: true }
+              : { op: 'noop', result: false })
+            if (!claimed) { await release(); throw rejected('Payment proof has already been consumed.') }
+            owned.push(proof)
+          }
+          if (challenge.expires && Date.parse(challenge.expires) <= Date.now()) {
+            await release()
+            throw rejected('Challenge expired.')
+          }
+          await markSubmitted(key, binding, knownHash)
+          // Preserve known hashes on ambiguous submission errors, and only release
+          // a reservation when the transport proves no transaction was submitted.
+          let hash: Hex
+          try { hash = payload.type === 'hash' ? payload.hash : P.TransactionIdSchema.parse(await prepared!.broadcast()) }
+          catch (error) {
+            if (error instanceof TransactionNotSubmittedError) {
+              await release()
+              throw rejected('Transaction was not submitted.')
+            }
+            throw new TransactionOutcomeUnknownError(knownHash, error)
+          }
+          if (knownHash !== hash) throw new TransactionOutcomeUnknownError(knownHash)
+          return await finish(key, { ...journal, status: 'submitted', hash }, verifiedHash)
+        } finally { await unlock() }
+      })
+    } catch (error) {
+      if (error instanceof TransactionRevertedError) throw rejected('Charge transaction reverted.')
+      if (error instanceof Errors.PaymentError) throw error
+      throw rejected(error instanceof Error ? error.message : 'Invalid TRON credential.')
+    }
+  }
+  const validated = new WeakMap<Context['credential'], Settle>()
+  const method = Method.toServer<typeof C.method, Defaults>(C.method, {
+    defaults,
+    async request({ request }) {
+      const terms = C.RequestSchema.parse(request)
+      assertTerms(terms)
+      if (terms.methodDetails.credentialTypes.some(t => !credentialTypes.includes(t))) throw new Error('Unconfigured charge credential type.')
+      if (terms.methodDetails.credentialTypes.includes('permit2') && (!P.isSameAddress(terms.methodDetails.spender!, defaults.methodDetails.spender!) ||
+          !P.isSameAddress(terms.methodDetails.permit2Address!, defaults.methodDetails.permit2Address!))) throw new Error('Charge route Permit2 configuration mismatch.')
+      await checkConfiguration()
+      return request
+    },
+    transport: challengeTransport(store, parameters.maxIssuedChallengesPerBucket, credentialTypes.some(t => t === 'authorization' || t === 'permit2') ? adapter.canPayFees : undefined),
+    stableBinding: request => ({ amount: request.amount, currency: request.currency, recipient: request.recipient,
+      externalId: request.externalId ?? '', methodDetails: request.methodDetails }),
+    async validate(context) {
+      const settle = await preflight(context, context.operation === 'broadcast')
+      if (context.operation === 'broadcast') validated.set(context.credential, settle)
+      return { challenge: context.credential.challenge, credential: context.credential, request: context.credential.challenge.request,
+        method: 'tron', intent: 'charge', details: {} }
+    },
+    async broadcast(context) {
+      const settle = validated.get(context.credential) ?? await preflight(context, true)
+      validated.delete(context.credential)
+      return settle()
     },
   })
   return Object.assign(method, {
