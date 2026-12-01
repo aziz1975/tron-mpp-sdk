@@ -75,7 +75,14 @@ export function createConfiguredSession(transport: TronTransport, options: Confi
         return relay({ action, channelId, cumulativeAmount, nonce, deadline, voucherSignature, payeeSignature })
       }
       const { settlementAccount: _directPayee, ...relayed } = adapter
-      return { ...relayed, settle: (id, amount, signature) => settle('settle', id, amount, signature), close: (id, amount, signature) => settle('close', id, amount, signature) }
+      return { ...relayed, async checkConfiguration(token, fundingPermit, authorization) {
+        await adapter.checkConfiguration?.(token, fundingPermit, authorization)
+        if (!transport.checkFunctions) throw new Error('Relayed settlement requires escrow function verification.')
+        await transport.checkFunctions(escrow, [
+          'settleWithAuthorization(bytes32,uint128,uint256,uint256,bytes,bytes)',
+          'closeWithAuthorization(bytes32,uint128,uint256,uint256,bytes,bytes)',
+        ])
+      }, settle: (id, amount, signature) => settle('settle', id, amount, signature), close: (id, amount, signature) => settle('close', id, amount, signature) }
     },
     async inspect() {
       const [configured, allowed, gracePeriod, domain, permitDomain] = await Promise.all([
@@ -86,7 +93,7 @@ export function createConfiguredSession(transport: TronTransport, options: Confi
       ])
       if (permit2 && !P.isSameAddress(decodeAbiParameters([{ type: 'address' }], configured)[0], permit2)) throw new Error('Escrow PERMIT2() does not match the configured Permit2 contract.')
       if (!decodeAbiParameters([{ type: 'bool' }], allowed)[0]) throw new Error('The escrow does not allow the configured currency.')
-      if (!Number.isSafeInteger(gracePeriod) || gracePeriod < 900) throw new Error('Escrow close grace period must be at least 900 seconds.')
+      if (!Number.isSafeInteger(gracePeriod) || gracePeriod < 600) throw new Error('Escrow close grace period must be at least 600 seconds.')
       const domainHash = (name: string, version?: string) => keccak256(encodeAbiParameters(
         version ? [{ type: 'bytes32' }, { type: 'bytes32' }, { type: 'bytes32' }, { type: 'uint256' }, { type: 'address' }] : [{ type: 'bytes32' }, { type: 'bytes32' }, { type: 'uint256' }, { type: 'address' }],
         version ? [keccak256(toBytes('EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)')), keccak256(toBytes(name)), keccak256(toBytes(version)), BigInt(chainId), escrow] : [keccak256(toBytes('EIP712Domain(string name,uint256 chainId,address verifyingContract)')), keccak256(toBytes(name)), BigInt(chainId), permit2!],

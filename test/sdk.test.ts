@@ -345,10 +345,12 @@ describe('session vouchers and durable accounting', () => {
     payload.additionalDeposit = '20'
     expect((await f.manager.accept(f.request, payload, P.formatSource(account.address, chainId))).deposit).toBe('120')
   })
-  it('rejects escrow grace periods shorter than 15 minutes', async () => {
+  it('accepts the ten-minute escrow grace period and rejects a shorter one', async () => {
     const f = sessionFixture()
-    f.adapter.gracePeriod = async () => 899
+    f.adapter.gracePeriod = async () => 599
     await expect(f.open()).rejects.toMatchObject({ status: 500 })
+    f.adapter.gracePeriod = async () => 600
+    await expect(f.open()).resolves.toMatchObject({ closed: false })
   })
   it('binds EIP-3009 funding nonce to the depositor and channel terms', () => {
     expect(P.authorizationNonce({ from: account.address, payee: recipient, token, salt })).not.toBe(P.authorizationNonce({ from: account.address, payee: other.address, token, salt }))

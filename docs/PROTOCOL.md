@@ -132,7 +132,7 @@ The transaction credential carries hex-encoded signed protobuf bytes. Transactio
 
 The built-in transport checks the endpoint's genesis block and the currency contract before offering a charge. Permit2 defaults to the published mainnet or Nile deployment when `permit2.spender` is configured. Set `permit2.address` on both sides for a private deployment. The default confirmation policy uses the first included successful transaction. Use `createChargeAdapter(transport, { solidified: true })` to require the solidity node's receipt.
 
-Server-broadcast charge adapters must implement `prepare(challenge, payload, payer)`. It signs or inspects the transaction and returns its hash and a `broadcast()` function. The server reserves the challenge and proof and saves the transaction ID before invoking that function. Supply an atomic server store explicitly. Hash clients can share `paymentStore` across restarts and recover an operation by its merchant order ID (`externalId`), or by challenge ID when no order ID is available.
+Server-broadcast charge adapters must implement `prepare(challenge, payload, payer)`. It signs or inspects the transaction and returns its hash and a `broadcast()` function. The server reserves the challenge and proof and saves the transaction ID before invoking that function. Supply an atomic server store explicitly. Configure a shared, durable client `paymentStore` for every credential type. Use a stable merchant `externalId` or supply `orderId(challenge)` to identify the same purchase across challenges. Without either, protection is scoped to the challenge. Signed credentials are reused on an exact retry. A replacement challenge for the same order yields an unknown outcome until the application establishes that the previous credential cannot settle and returns true from `confirmUnpaid`. A timeout alone is insufficient.
 
 Charge credential rejections return HTTP 402, a fresh `WWW-Authenticate: Payment`
 challenge, and the standard `malformed-credential`, `invalid-challenge`, or
@@ -147,7 +147,7 @@ Deploy `TronPaymentChannel` from the separate
 [`tron-mpp-sdk-contract`](../../tron-mpp-sdk-contract/README.md) repository
 with an allowlist of exact-transfer,
 non-rebasing tokens, the selected TRON Permit2 address (or zero when disabled),
-and a grace period of at least 900 seconds. No deployment is performed by this SDK.
+and a grace period of at least 600 seconds. No deployment is performed by this SDK.
 Use a separate deployment per network. Confirm the address and supported entry
 points before advertising sponsored formats. SUN.io publishes a TRON Permit2
 deployment, but a deployment on Nile/Shasta must be configured independently.
@@ -181,9 +181,9 @@ actions and return a receipt without running the protected handler.
 
 For a metered SSE route, set `chargeOnVerify: false`. After the HTTP payment succeeds, return the response from `manager.stream(challenge, channelId, frames)`. The `frames(signal)` callback returns an async iterable of complete SSE frames. Each frame costs one unit. The response carries an initial receipt, stops on exhausted credit, emits `payment-need-voucher` with the required cumulative amount, and ends with `payment-receipt`. A replacement stream takes ownership of the channel. Use the supplied abort signal to cancel upstream work. Custom transports can still call `manager.consume` directly.
 
-For a paid open or voucher, billing records both the signed nonce and the operation identified by the challenge and `Idempotency-Key`. A duplicate returns HTTP 409 and leaves the debit and handler execution count unchanged. Cache the application response when callers need to retrieve the original result.
+For a paid open or voucher, billing records the signed nonce and binds the payer, challenge and `Idempotency-Key` to a single channel before server-funded deposits or debits. A duplicate returns HTTP 409 and leaves the debit and handler execution count unchanged. Cache the application response when callers need to retrieve the original result.
 
-Enable `maintenance: { intervalMs, idleTimeoutMs, onError }` on the server session factory to monitor active channels. The watcher tracks channels in the shared store, settles during forced-close grace periods and cooperatively closes idle channels after the configured timeout. Omit `idleTimeoutMs` to monitor only forced closes. Call `manager.cleanup()` when shutting down the worker.
+The server checks for forced closes on startup and every 60 seconds. Configure `maintenance: { intervalMs, idleTimeoutMs, onError }` to adjust the watcher. When upgrading a server that previously ran without maintenance, pass each known active channel ID to `manager.watchChannel(id)` to include it before its next request. The watcher tracks channels in the shared store, settles during forced-close grace periods and cooperatively closes idle channels after the configured timeout. Omit `idleTimeoutMs` to monitor only forced closes. Call `manager.cleanup()` when shutting down the worker.
 
 Each idempotency key has a separate durable record. The channel record holds only
 constant-size accounting and a write-ahead marker, so interrupted marker writes
@@ -357,7 +357,7 @@ const receipt = await chargeMethod.reconcile(challengeId)
 Reconciliation verifies the saved transaction evidence and returns its receipt;
 it does not execute a protected handler. Calling it again after successful
 reconciliation returns the saved receipt. The application owns any resulting
-service delivery or refund. Unknown submissions without a saved hash remain
+service delivery or refund. If installation of the replay markers was interrupted, reconciliation finishes a client-broadcast charge or releases a provably unsubmitted server charge for retry. Unknown submissions without a saved hash remain
 blocked for operator investigation. A provably unsubmitted attempt releases its
 charge reservation; a confirmed reverted charge remains rejected and requires a
 new challenge. Never delete an unresolved reservation merely to retry a payment.
@@ -378,7 +378,7 @@ and the transaction hash when available. Retry the same plan with an active chal
 and the same wallet or `fundingStore`. The wallet verifies the saved escrow event and
 uses the original channel and voucher. Pass a persistent atomic `fundingStore` to
 `createSessionWallet` or `createConfiguredSession` for recovery after a restart. The
-default store lives in the wallet instance's memory. The built-in transport saves the
+default store lives in the wallet instance's memory. For automatic payments, also pass a durable client `receiptStore` so the SDK can recover the original plan and signed credential. The built-in transport saves the
 signed transaction hash before broadcasting. If the submission remains unresolved,
 check the original transaction before clearing the funding record. Save the completed
 credential before submitting it to the server so HTTP retries can reuse it.
@@ -407,10 +407,7 @@ Recovery requires the exact authorization and signature previously validated and
 reserved; it does not make an expired authorization valid for a new submission.
 The original signed funding data can also be checked through the server-only
 `manager.reconcileFunding(request, channelId, funding)` API. This never broadcasts
-or delivers service and can be used after the HTTP challenge expires. Unknown
-hashless submissions remain blocked. A crash between submission and recording its hash requires
-looking up the submitting account's transaction; reconciliation cannot recover a
-missing hash automatically. Do not delete replay history on restart or upgrade.
+or delivers service and can be used after the HTTP challenge expires. Custom server funding adapters must implement `prepareFunding(request, channelId, funding)` and return a signed transaction hash and a deferred `broadcast()` function. The SDK saves the hash before calling that function. Legacy submissions without a saved hash still require an operator to identify the original transaction. Do not delete replay history on restart or upgrade.
 
 Sessions validate signatures before stale-voucher idempotency, enforce uint128
 limits, and store spent amounts before delivery. Contract-wallet signature validity

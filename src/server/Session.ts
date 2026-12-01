@@ -20,8 +20,8 @@ export type SessionParameters = {
   /** Authenticate a draft credential via the HTTP application's existing identity. */
   authenticateRequest?: (request: Method.CapturedRequest, challenge: S.Challenge) => Promise<string | null>
   minimumSponsoredDeposit?: string
-  /** Enable the durable forced-close watcher and optional idle closure. */
-  maintenance?: { intervalMs?: number; idleTimeoutMs?: number; onError: (error: unknown) => void }
+  /** Configure the default forced-close watcher and optional idle closure. */
+  maintenance?: { intervalMs?: number; idleTimeoutMs?: number; onError?: (error: unknown) => void }
   maxVouchersPerSecond?: number
   authorizationDomain?: P.AuthorizationDomain
   credentialTypes?: readonly ('hash' | 'permit2' | 'authorization')[]
@@ -80,15 +80,13 @@ export class SessionManager {
     this.activeKey = `tron:session:active:${parameters.adapter.chainId}:${P.normalizeAddress(parameters.adapter.escrowContract)}:${P.normalizeAddress(parameters.recipient)}:${P.normalizeAddress(parameters.currency)}`
     const rate = parameters.maxVouchersPerSecond ?? 10
     if (!Number.isSafeInteger(rate) || rate < 1) throw new RangeError('Invalid voucher rate limit.')
-    if (parameters.maintenance) {
-      const { intervalMs = 60_000, idleTimeoutMs, onError } = parameters.maintenance
-      if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs >= 900_000 || typeof onError !== 'function') throw new RangeError('Invalid session maintenance interval or error handler.')
-      if (idleTimeoutMs !== undefined && (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1)) throw new RangeError('Invalid idle timeout.')
-      const tick = () => { void this.maintain().catch(onError) }
-      this.timer = setInterval(tick, intervalMs)
-      this.timer.unref?.()
-      tick()
-    }
+    const { intervalMs = 60_000, idleTimeoutMs, onError = (error: unknown) => console.error('Session maintenance failed', error) } = parameters.maintenance ?? {}
+    if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs >= 600_000 || typeof onError !== 'function') throw new RangeError('Invalid session maintenance interval or error handler.')
+    if (idleTimeoutMs !== undefined && (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1)) throw new RangeError('Invalid idle timeout.')
+    const tick = () => { void this.maintain().catch(onError) }
+    this.timer = setInterval(tick, intervalMs)
+    this.timer.unref?.()
+    tick()
   }
   private binding(request: S.Request) { return JSON.stringify([request.amount, request.currency, request.recipient, request.unitType ?? '', request.externalId ?? '', request.methodDetails.minVoucherDelta ?? '0']) }
   state(id: Hex): Promise<SessionState | null> {
@@ -106,7 +104,7 @@ export class SessionManager {
   }
   private async assertGrace(): Promise<void> {
     const grace = await this.parameters.adapter.gracePeriod()
-    if (!Number.isSafeInteger(grace) || grace < 900) throw new Errors.InternalPaymentError({ cause: new Error('Escrow grace period must be at least 900 seconds.') })
+    if (!Number.isSafeInteger(grace) || grace < 600) throw new Errors.InternalPaymentError({ cause: new Error('Escrow grace period must be at least 600 seconds.') })
   }
   private async channel(request: S.Request, id: Hex, allowPendingClose = false): Promise<S.Channel> {
     this.assertRequest(request, id)
@@ -160,7 +158,7 @@ export class SessionManager {
       if (!(this.parameters.credentialTypes ?? ['hash']).includes(funding.type)) throw new InvalidRequestError('Funding capability not configured.')
       if (funding.type === 'permit2' && (!this.parameters.permit2Contract || !request.methodDetails.permit2Contract ||
           !P.isSameAddress(request.methodDetails.permit2Contract, this.parameters.permit2Contract))) throw new InvalidRequestError('Untrusted Permit2 contract.')
-      if (!this.parameters.adapter.fund) throw new InvalidRequestError('Adapter has no sponsored funding support.')
+      if (!this.parameters.adapter.prepareFunding) throw new InvalidRequestError('Adapter has no sponsored funding support.')
       if (source && !P.isSameAddress(this.source(source, request.methodDetails.chainId), funding.authorization.from)) fail('signer-mismatch', 402, 'Funding source mismatch.')
     }
     const amount = funding ? ('value' in funding.authorization ? funding.authorization.value : funding.authorization.permitted.amount) : undefined
@@ -218,10 +216,25 @@ export class SessionManager {
       if (expected !== id || !P.isSameAddress(before.authorizedSigner, payload.authorizedSigner ?? P.zeroAddress)) throw new InvalidRequestError('Open channel identity mismatch.')
     }
     return async () => {
-      if (this.parameters.maintenance) await this.parameters.store.update(this.activeKey, raw => {
-        const ids = (raw ?? []) as Hex[]
-        return ids.includes(id) ? { op: 'noop', result: undefined } : { op: 'set', value: [...ids, id], result: undefined }
-      })
+      if (billing?.operationKey) {
+        if (!challenge?.expires) throw new InvalidRequestError('A keyed session operation requires an expiring challenge.')
+        // A challenge can be fulfilled from several channels owned by this payer.
+        // Reserve its business operation before funding or debiting any one of them.
+        const digest = keccak256(toBytes(JSON.stringify([P.normalizeAddress(before.payer), challenge.realm, challenge.id, billing.operationKey])))
+        const fundingId = funding ? keccak256(toBytes(JSON.stringify(funding))) : undefined
+        const bucket = `tron:session:operations:${request.methodDetails.chainId}:${digest.slice(2, 5)}`
+        await this.parameters.store.update(bucket, raw => {
+          const now = Date.now(), expires = Date.parse(challenge.expires!)
+          if (!(expires > now)) fail('challenge-not-found', 402, 'Session challenge expired.')
+          const entries = Object.fromEntries(Object.entries((raw ?? {}) as Record<string, { channel: Hex; expires: number; fundingId?: string }>).filter(([, entry]) => entry.expires > now))
+          const previous = entries[digest]
+          if (previous) {
+            if (previous.channel !== id || previous.fundingId !== fundingId) fail('request-replayed', 409, 'This operation is already bound to a channel and funding credential.')
+            return { op: 'noop', result: undefined }
+          }
+          return { op: 'set', value: { ...entries, [digest]: { channel: id, expires, ...(fundingId ? { fundingId } : {}) } }, result: undefined }
+        })
+      }
       if (funding) await this.fund(request, id, funding, amount!)
       const channel = await this.channel(request, id, payload.action === 'close' || payload.action === 'topUp')
       if (source && funding?.action !== 'topUp' && !P.isSameAddress(this.source(source, request.methodDetails.chainId), channel.payer)) fail('signer-mismatch', 402, 'Session source mismatch.')
@@ -231,6 +244,7 @@ export class SessionManager {
         if (expected !== id || !P.isSameAddress(channel.authorizedSigner, payload.authorizedSigner ?? P.zeroAddress)) throw new InvalidRequestError('Open channel identity mismatch.')
         if (BigInt(channel.deposit) - BigInt(channel.settled) < BigInt(request.amount)) fail('insufficient-balance', 402, 'Deposit does not cover one unit.')
       }
+      await this.registerChannel(id)
       if (payload.action === 'topUp') {
         return this.records.update(id, current => {
           live(current)
@@ -280,13 +294,16 @@ export class SessionManager {
       await S.validateFunding(request, id, funding, this.parameters.authorizationDomain, this.parameters.adapter.contractSignature)
     }
     if (validateOnly) return binding
+    const prepared = !recoverOnly && (!existing || existing.status === 'failed')
+      ? await this.parameters.adapter.prepareFunding!(request, id, funding) : undefined
+    const preparedHash = prepared && P.Bytes32Schema.parse(prepared.hash)
     const operationId = crypto.randomUUID()
     const record = await this.parameters.store.update(key, (raw): Store.Change<unknown, { submit: boolean; hash: Hex | undefined; id: string }> => {
       const current = raw as FundingRecord | null
       if (current?.binding && current.binding !== binding) throw new InvalidRequestError('Funding credential differs from the reserved authorization.')
       if (raw === null || current?.status === 'failed') {
-        if (recoverOnly) throw new TransactionOutcomeUnknownError()
-        return { op: 'set', value: { id: operationId, status: 'pending', binding }, result: { submit: true, hash: undefined as Hex | undefined, id: operationId } }
+        if (!preparedHash) throw new TransactionOutcomeUnknownError()
+        return { op: 'set', value: { id: operationId, status: 'submitted', hash: preparedHash, binding }, result: { submit: true, hash: preparedHash, id: operationId } }
       }
       if (current?.hash) return { op: 'noop', result: { submit: false, hash: current.hash, id: current.id } }
       throw new TransactionOutcomeUnknownError()
@@ -302,8 +319,7 @@ export class SessionManager {
     let hash = record.hash
     try {
       if (record.submit) {
-        hash = P.Bytes32Schema.parse(await this.parameters.adapter.fund!(request, id, funding))
-        await save('submitted', hash)
+        if (P.TransactionIdSchema.parse(await prepared!.broadcast()) !== hash) throw new TransactionOutcomeUnknownError(hash)
       }
       await this.parameters.adapter.verifyTransaction(hash!, funding.action, id, amount)
       await save('verified', hash)
@@ -374,6 +390,22 @@ export class SessionManager {
   cleanup(): void {
     clearInterval(this.timer)
     for (const stream of this.streams.values()) stream.abort()
+  }
+
+  private async registerChannel(id: Hex): Promise<void> {
+    await this.parameters.store.update(this.activeKey, raw => {
+      const ids = (raw ?? []) as Hex[]
+      return ids.includes(id) ? { op: 'noop', result: undefined } : { op: 'set', value: [...ids, id], result: undefined }
+    })
+  }
+
+  /** Register a known channel from a deployment that previously ran without maintenance. */
+  async watchChannel(channelId: Hex): Promise<void> {
+    const id = P.Bytes32Schema.parse(channelId)
+    if (!await this.state(id)) throw new InvalidRequestError('Session accounting not initialized.')
+    const channel = await this.parameters.adapter.channel(id)
+    if (!channel || !P.isSameAddress(channel.payee, this.parameters.recipient) || !P.isSameAddress(channel.token, this.parameters.currency)) throw new InvalidRequestError('Channel does not match this deployment.')
+    await this.registerChannel(id)
   }
 
   /** A scheduler may also await this pass explicitly. Operations are fenced by the per-channel store. */
@@ -506,7 +538,7 @@ export class SessionManager {
 export function session(parameters: SessionParameters): Method.Server<typeof S.method, Pick<S.Request, 'currency' | 'recipient' | 'methodDetails'>> & { manager: SessionManager } {
   if (parameters.credentialTypes?.includes('permit2')) parameters = { ...parameters, permit2Contract: P.permit2Address(parameters.adapter.chainId, parameters.permit2Contract) }
   const formats = [...(parameters.credentialTypes ?? ['hash'])]
-  if (formats.some(f => f !== 'hash') && !parameters.adapter.fund) throw new Error('Sponsored funding requires an adapter.')
+  if (formats.some(f => f !== 'hash') && !parameters.adapter.prepareFunding) throw new Error('Sponsored funding requires adapter.prepareFunding().')
   if (formats.includes('permit2') && !parameters.permit2Contract) throw new Error('Configure TRON Permit2 address.')
   if (formats.includes('authorization') && !parameters.authorizationDomain) throw new Error('Configure EIP-3009 token domain.')
   if (parameters.adapter.canSettle === false || (parameters.adapter.settlementAccount && !P.isSameAddress(parameters.adapter.settlementAccount, parameters.recipient))) throw new Error('Session settlement requires the configured payee or a payee-authorized relayer.')

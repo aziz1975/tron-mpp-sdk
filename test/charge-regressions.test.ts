@@ -70,6 +70,21 @@ describe('charge client payment policy', () => {
     expect(P.parseSource(source.replace(String(chainId), `0x${chainId.toString(16)}`), chainId)).toBe(account.address)
     expect(C.HashPayloadSchema.parse({ type: 'hash', hash: hash.slice(2).toUpperCase() }).hash).toBe(hash)
   })
+  it.each(['transaction', 'permit2', 'authorization'] as const)('reuses the signed %s credential and blocks another attempt under a fresh challenge', async type => {
+    const a = adapter(), c = echo(challenge(type)), paymentStore = Store.memory()
+    c.request.externalId = 'invoice-425'
+    const options = { adapter: a, chainIds: [chainId], currencies: [token], recipients: [recipient], maxAtomicAmount: '100',
+      permit2: { address: permit2, spender: recipient }, authorizationDomain: { name: 'Token', version: '2' }, paymentStore }
+    const first = await clientCharge(options).createCredential({ challenge: c })
+    const restarted = clientCharge(options)
+    expect(await restarted.createCredential({ challenge: c })).toBe(first)
+    const fresh = { ...c, id: 'replacement' }
+    await expect(restarted.createCredential({ challenge: fresh })).rejects.toMatchObject({ status: 503 })
+    const confirmUnpaid = vi.fn(async () => true)
+    const next = await clientCharge({ ...options, confirmUnpaid }).createCredential({ challenge: fresh })
+    expect(confirmUnpaid).toHaveBeenCalledWith(first, expect.objectContaining({ id: fresh.id }))
+    expect(Credential.deserialize(next).challenge.id).toBe(fresh.id)
+  })
   it('requires an explicit server store', () => {
     const f = fixture()
     // @ts-expect-error exercise JavaScript callers too
@@ -289,6 +304,29 @@ describe('charge settlement recovery', () => {
     await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 402 })
     await expect(f.method.reconcile(f.c.id)).rejects.toThrow(/Wrong token transfer/)
     expect(f.a.submit).toHaveBeenCalledTimes(1)
+  })
+  it.each(['transaction', 'hash', 'permit2'] as const)('recovers an interrupted %s proof installation after restart', async type => {
+    const backing = Store.memory()
+    let stop = true
+    const store: Store.AtomicStore = { ...backing, async update(key, fn) {
+      if (stop && key.startsWith(type === 'permit2' ? `tron:charge:${chainId}:permit2:` : 'tron:charge:transaction:')) {
+        stop = false
+        throw new Error('Interrupted write')
+      }
+      return backing.update(key, fn)
+    } }
+    const f = fixture(type, store)
+    const payload = type === 'hash' ? { type, hash } as const : type === 'transaction' ? transaction
+      : C.PayloadSchema.parse(Credential.deserialize(await client(f.a).createCredential({ challenge: echo(f.c) })).payload)
+    await expect(f.method.verify(verification(f.c, payload))).rejects.toThrow()
+    expect(await store.get(journalKey(f.c.id))).toMatchObject({ hash, status: 'pending' })
+    const restarted = serverCharge(f.parameters)
+    if (type === 'hash') await expect(restarted.reconcile(f.c.id)).resolves.toMatchObject({ reference: hash })
+    else {
+      await expect(restarted.reconcile(f.c.id)).rejects.toBeInstanceOf(TransactionNotSubmittedError)
+      expect(f.a.submit).not.toHaveBeenCalled()
+      await expect(restarted.verify(verification(f.c, payload))).resolves.toMatchObject({ reference: hash })
+    }
   })
   it('preserves a known transaction hash in the error if saving submission state fails', async () => {
     const backing = Store.memory()

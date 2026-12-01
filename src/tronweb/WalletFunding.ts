@@ -17,6 +17,7 @@ type Pending = z.infer<typeof PendingSchema>
 export async function executeWalletFunding(parameters: {
   store: Store.AtomicStore
   key: string
+  recoverOnly?: boolean
   binding: string
   prepare: () => Promise<Draft> | Draft
   approve: () => Promise<void>
@@ -48,6 +49,7 @@ export async function executeWalletFunding(parameters: {
 
   const existing = await store.get(key)
   if (existing !== null) return complete(PendingSchema.parse(existing))
+  if (parameters.recoverOnly) throw new TransactionOutcomeUnknownError()
   const draft = DraftSchema.parse(await parameters.prepare())
   const pending: Pending = { id: crypto.randomUUID(), binding, draft }
   const reserved = await store.update(key, value => value === null

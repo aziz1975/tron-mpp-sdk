@@ -27,7 +27,8 @@ const domain = { name: 'Token', version: '2' }
 function fixture(options: Partial<SessionParameters> = {}) {
   const chain: S.Channel = { payer: account.address, payee: recipient, token, authorizedSigner: P.zeroAddress,
     deposit: '100', settled: '0', closeRequestedAt: '0', finalized: false }
-  const adapter: S.Adapter = { chainId, escrowContract: escrow, gracePeriod: async () => 900,
+  const adapter: S.Adapter = { chainId, escrowContract: escrow,
+    prepareFunding: async (...args) => ({ hash, broadcast: () => adapter.fund!(...args) }), gracePeriod: async () => 900,
     channel: vi.fn(async () => ({ ...chain })), verifyTransaction: vi.fn(async () => {}),
     fund: vi.fn(async () => hash), settle: vi.fn(async (_id, amount) => { chain.settled = amount; return { hash } }),
     close: vi.fn(async () => { chain.finalized = true; return { hash } }),
@@ -129,17 +130,37 @@ describe('HTTP session authentication and replay protection', () => {
       expect(f.adapter.close).toHaveBeenCalledWith(id, '2', expect.any(String))
     } finally { f.method.manager.cleanup(); vi.useRealTimers() }
   })
-  it('settles a forced close after restarting the watcher', async () => {
-    const f = fixture({ maintenance: { onError: vi.fn() } })
+  it.each([false, true])('settles a forced close with default maintenance, upgrading a legacy index: %s', async legacy => {
+    const f = fixture()
     await f.open('2')
     f.method.manager.cleanup()
     f.chain.closeRequestedAt = String(Math.floor(Date.now() / 1000))
+    if (legacy) await f.parameters.store.delete(`tron:session:active:${chainId}:${escrow}:${recipient}:${token}`)
     const resumed = session(f.parameters)
     try {
       await resumed.manager.maintain()
+      if (legacy) {
+        expect(f.adapter.settle).not.toHaveBeenCalled()
+        await resumed.manager.watchChannel(id)
+        await resumed.manager.maintain()
+      }
       expect(f.adapter.settle).toHaveBeenCalledWith(id, '2', expect.any(String))
       expect((await resumed.manager.state(id))?.settledOnChain).toBe('2')
     } finally { resumed.manager.cleanup() }
+  })
+  it('binds a paid operation to one channel across concurrent signed opens', async () => {
+    const f = fixture(), c = await f.challenge()
+    const key = { 'Idempotency-Key': 'one-operation' }
+    const requests = await Promise.all([salt, hash].map(async channelSalt => {
+      const channelId = P.computeChannelId({ payer: account.address, payee: recipient, token, salt: channelSalt, escrowContract: escrow, chainId })
+      const signature = await sign(P.voucherTypedData({ chainId, escrowContract: escrow, channelId, cumulativeAmount: '2' }))
+      const payload = await authorizeSessionRequest(c, { action: 'open', type: 'hash', channelId, cumulativeAmount: '2', signature, hash, salt: channelSalt }, sign)
+      return { channelId, header: f.header(c, payload) }
+    }))
+    const results = await Promise.all(requests.map(r => f.submit(r.header, key)))
+    expect(results.map(r => r.status === 402 ? r.challenge.status : r.status).sort()).toEqual([200, 409])
+    const states = await Promise.all(requests.map(r => f.method.manager.state(r.channelId)))
+    expect(states.map(state => state?.spent ?? '0').sort()).toEqual(['0', '1'])
   })
   it('rejects credential replay even when the untrusted Idempotency-Key is changed', async () => {
     const f = fixture(), { credential } = await f.open()
@@ -236,6 +257,21 @@ describe('Permit2 session management and metered delivery', () => {
       S.fundingTypedData(request, id, intent) as TypedDataDefinition) })
   }
 
+  it('rejects a second funding authorization for a paid operation before broadcasting it', async () => {
+    const f = fixture()
+    const { c, payload } = await sponsoredOpen(f, 'permit2', '2')
+    const key = { 'Idempotency-Key': 'fund-once' }
+    expect((await f.submit(f.header(c, payload), key)).status).toBe(200)
+    if (payload.action !== 'open' || payload.type !== 'permit2') throw new Error('Expected Permit2 open')
+    const updated = { ...payload, authorization: { ...payload.authorization, nonce: '3' } }
+    updated.signature = await sign(S.fundingTypedData(c.request, id, updated))
+    const retry = await authorizeSessionRequest(c, updated, sign)
+    const result = await f.submit(f.header(c, retry), key)
+    if (result.status !== 402) throw new Error('Expected an idempotency conflict')
+    expect(result.challenge.status).toBe(409)
+    expect(f.adapter.fund).toHaveBeenCalledTimes(1)
+    expect(await f.method.manager.state(id)).toMatchObject({ spent: '1' })
+  })
   it.each(['open', 'voucher'] as const)('preserves the %s streaming response when automatic billing is disabled', async action => {
     const f = await funded({ chargeOnVerify: false }, '0')
     let result = f.result

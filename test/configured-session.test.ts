@@ -40,6 +40,19 @@ describe('configured SDK sessions', () => {
     expect(sdk.stateBinding({ serverUrl: 'local', recipient: payee, payer })).toBe(JSON.stringify([chainId, 'local', token, payee, escrow, permit2, payer]))
     expect(createConfiguredSession(transport(), options).stateBinding({ serverUrl: 'local', recipient: payee, payer })).not.toBe(sdk.stateBinding({ serverUrl: 'local', recipient: payee, payer }))
   })
+  it('checks both relayed settlement functions before offering the configured escrow', async () => {
+    const t = transport()
+    t.call = async () => encodeAbiParameters([{ type: 'bool' }], [true])
+    const adapter = createConfiguredSession(t, options).serverAdapter(t.signTypedData!)
+    await expect(adapter.checkConfiguration!(token)).rejects.toThrow('requires escrow function verification')
+    t.checkFunctions = vi.fn(async (_contract: string, signatures: readonly string[]) => {
+      if (signatures.some(value => value.startsWith('closeWithAuthorization('))) throw new Error('Missing relayed close')
+    })
+    await expect(adapter.checkConfiguration!(token)).rejects.toThrow('Missing relayed close')
+    expect(t.checkFunctions).toHaveBeenCalledWith(escrow, [
+      'settleWithAuthorization(bytes32,uint128,uint256,uint256,bytes,bytes)', 'closeWithAuthorization(bytes32,uint128,uint256,uint256,bytes,bytes)',
+    ])
+  })
   it('rejects foreign escrow/network challenges before payment preparation or signing', async () => {
     const t = transport(), sdk = createConfiguredSession(t, options), preparePayment = vi.fn()
     const method = sdk.client({ recipients: [payee], payer, maxUnitAmount: '1', maxCumulativeAmount: '10', preparePayment })

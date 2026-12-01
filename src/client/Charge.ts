@@ -1,4 +1,4 @@
-import { Credential, Method, Store } from 'mppx'
+import { Challenge, Credential, Method, Store } from 'mppx'
 import { keccak256, toBytes, type Hex } from 'viem'
 import * as C from '../protocol/Charge.js'
 import * as P from '../protocol/Primitives.js'
@@ -14,8 +14,12 @@ export type ChargeParameters = {
   credentialTypes?: readonly C.CredentialType[]
   /** Trusted contracts/spenders; never approve a contract obtained only from a challenge. */
   permit2?: { address?: string; spender: string }
-  /** Persist hash payments by merchant order across retries and client restarts. */
+  /** Persist charge attempts by merchant order across retries and client restarts. */
   paymentStore?: Store.AtomicStore
+  /** Stable application order ID when the merchant does not send externalId. */
+  orderId?: (challenge: C.Challenge) => string | undefined
+  /** Return true only after independently establishing that the earlier credential cannot settle. */
+  confirmUnpaid?: (previousCredential: string, challenge: C.Challenge) => Promise<boolean>
   confirm?: (terms: { request: C.Request; transfers: P.Transfer[]; smallPrimaryRemainder: boolean }) => Promise<boolean>
   /** Return a fully signed application transaction for this challenge. */
   signedTransaction?: (challenge: C.Challenge) => Promise<string>
@@ -41,13 +45,14 @@ export function charge(parameters: ChargeParameters) {
       const c = { ...challenge, request }
       if (parameters.confirm && !await parameters.confirm({ request: structuredClone(request), transfers: structuredClone(transfers),
         smallPrimaryRemainder: transfers.length > 1 && BigInt(transfers[0]!.amount) * 10n < BigInt(request.amount) })) throw new Error('Payment declined.')
-      const operation = request.externalId ? ['order', request.externalId] : ['challenge', challenge.id]
+      const orderId = request.externalId ?? parameters.orderId?.(c)
+      const operation = orderId ? ['order', orderId] : ['challenge', challenge.id]
       const paymentKey = `tron:client:charge:${keccak256(toBytes(JSON.stringify([adapter.chainId, challenge.realm, payer, operation])))}`
       const terms = JSON.stringify([request.currency, transfers])
-      type Payment = { terms: string; hash?: Hex }
-      const existing = await payments.get(paymentKey) as Payment | null
+      type Payment = { terms: string; hash?: Hex; credential?: string; challenge?: string }
+      let existing = await payments.get(paymentKey) as Payment | null
       if (existing && existing.terms !== terms) throw new Error('Payment terms changed for the same operation.')
-      if (existing && !existing.hash) throw new TransactionOutcomeUnknownError()
+      const wireChallenge = Challenge.serialize(challenge)
       const types = request.methodDetails.credentialTypes.filter(t => {
         if (t === 'hash' && !parameters.credentialTypes?.includes(t)) return false
         if (parameters.credentialTypes && !parameters.credentialTypes.includes(t)) return false
@@ -59,6 +64,20 @@ export function charge(parameters: ChargeParameters) {
         if (t === 'authorization') return Boolean(adapter.signTypedData && parameters.authorizationDomain)
         return Boolean(adapter.createTransaction || (t === 'transaction' && parameters.signedTransaction))
       })
+      const checkedCredential = (credential: string) => {
+        if (!types.includes(C.PayloadSchema.parse(Credential.deserialize(credential).payload).type)) throw new Error('Saved credential type is outside the current payment policy.')
+        return credential
+      }
+      if (existing?.credential) {
+        if (existing.challenge === wireChallenge) return checkedCredential(existing.credential)
+        const prior = existing.credential
+        if (!await parameters.confirmUnpaid?.(prior, c)) throw new TransactionOutcomeUnknownError()
+        const cleared = await payments.update(paymentKey, raw => (raw as Payment | null)?.credential === prior
+          ? { op: 'delete', result: true } : { op: 'noop', result: false })
+        if (!cleared) throw new TransactionOutcomeUnknownError()
+        existing = null
+      }
+      if (existing && !existing.hash) throw new TransactionOutcomeUnknownError()
       let type = existing ? types.find(t => t === 'hash') : types[0]
       if (existing && !type) throw new TransactionOutcomeUnknownError(existing.hash)
       if (type === 'permit2') {
@@ -113,7 +132,15 @@ export function charge(parameters: ChargeParameters) {
       try {
         payload = C.PayloadSchema.parse(payload)
         await C.validatePayload({ challenge: c, payload, payer, authorizationDomain: parameters.authorizationDomain, contractSignature: adapter.contractSignature })
-        return Credential.serialize(Credential.from({ challenge, payload: C.wirePayload(payload), source: P.formatSource(payer, adapter.chainId) }))
+        const credential = Credential.serialize(Credential.from({ challenge, payload: C.wirePayload(payload), source: P.formatSource(payer, adapter.chainId) }))
+        if (payload.type === 'hash') return credential
+        // Publish exactly one signed credential for this operation, even across clients.
+        return await payments.update(paymentKey, raw => {
+          if (raw === null) return { op: 'set', value: { terms, challenge: wireChallenge, credential }, result: credential }
+          const saved = raw as Payment
+          if (saved.terms === terms && saved.challenge === wireChallenge && saved.credential) return { op: 'noop', result: checkedCredential(saved.credential) }
+          throw new TransactionOutcomeUnknownError(saved.hash)
+        })
       } catch (error) {
         if (payload.type === 'hash') throw new TransactionOutcomeUnknownError(payload.hash, error)
         throw error

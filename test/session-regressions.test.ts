@@ -25,7 +25,8 @@ function fixture(options: Partial<SessionParameters> = {}) {
   const request: S.Request = { amount: '1', currency: token, recipient, methodDetails: { chainId, escrowContract: escrow } }
   const channelId = P.computeChannelId({ payer: account.address, payee: recipient, token, salt, escrowContract: escrow, chainId })
   const chain: S.Channel = { payer: account.address, payee: recipient, token, authorizedSigner: P.zeroAddress, deposit: '100', settled: '0', closeRequestedAt: '0', finalized: false }
-  const adapter: S.Adapter = { chainId, escrowContract: escrow, gracePeriod: async () => 900, channel: vi.fn(async () => ({ ...chain })), verifyTransaction: vi.fn(async () => {}),
+  const adapter: S.Adapter = { chainId, escrowContract: escrow,
+    prepareFunding: async (...args) => ({ hash, broadcast: () => adapter.fund!(...args) }), gracePeriod: async () => 900, channel: vi.fn(async () => ({ ...chain })), verifyTransaction: vi.fn(async () => {}),
     close: vi.fn(async (_id, amount) => { chain.finalized = true; chain.settled = amount; return { hash } }),
     settle: vi.fn(async (_id, amount) => { chain.settled = amount; return { hash } }) }
   const store = options.store ?? Store.memory()
@@ -159,11 +160,16 @@ describe('sponsored funding recovery', () => {
     expect(f.adapter.fund).toHaveBeenCalledTimes(1)
     expect(f.adapter.verifyTransaction).toHaveBeenCalledWith(hash, 'open', f.channelId, '100')
   })
-  it('retains a reservation when submission failed without a known outcome or hash', async () => {
+  it('persists the prepared hash before a broadcast with an unknown outcome', async () => {
     const f = await sponsored()
-    f.adapter.fund = vi.fn(async () => { throw new Error('Lost connection') })
-    await expect(f.manager.accept(f.request, f.payload)).rejects.toMatchObject({ status: 503 })
-    await expect(new SessionManager(f.parameters).accept(f.request, f.payload)).rejects.toMatchObject({ status: 503 })
+    f.adapter.fund = vi.fn(async () => {
+      const funding = S.FundingSchema.parse(f.payload)
+      const key = `${f.stateKey}:fund:${P.typedDataHash(S.fundingTypedData(f.request, f.channelId, funding))}`
+      expect(await f.store.get(key)).toMatchObject({ hash, status: 'submitted' })
+      throw new Error('Lost connection')
+    })
+    await expect(f.manager.accept(f.request, f.payload)).rejects.toMatchObject({ status: 503, hash })
+    await expect(new SessionManager(f.parameters).accept(f.request, f.payload)).resolves.toMatchObject({ deposit: '100' })
     expect(f.adapter.fund).toHaveBeenCalledTimes(1)
   })
 })

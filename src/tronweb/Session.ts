@@ -67,6 +67,23 @@ export function createSessionAdapter(transport: TronTransport, escrowContract: s
     }
     return { hash }
   }
+  function fundingData(request: S.Request, channelId: Hex, funding: S.Funding): Hex {
+    const a = funding.authorization
+    const amount = BigInt('value' in a ? a.value : a.permitted.amount)
+    let data: Hex
+    if (funding.type === 'permit2' && 'permitted' in a) {
+      data = funding.action === 'open'
+        ? encodeFunctionData({ abi: escrowAbi, functionName: 'openWithPermit2', args: [request.recipient, request.currency, amount,
+          funding.salt!, funding.authorizedSigner ?? P.zeroAddress, a.from, BigInt(a.nonce), BigInt(a.deadline), funding.signature] })
+        : encodeFunctionData({ abi: escrowAbi, functionName: 'topUpWithPermit2', args: [channelId, amount, a.from, BigInt(a.nonce), BigInt(a.deadline), funding.signature] })
+    } else if ('value' in a) {
+      data = funding.action === 'open'
+        ? encodeFunctionData({ abi: escrowAbi, functionName: 'openWithAuthorization', args: [request.recipient, request.currency, amount,
+          funding.salt!, funding.authorizedSigner ?? P.zeroAddress, a.from, BigInt(a.validAfter), BigInt(a.validBefore), a.nonce, funding.signature] })
+        : encodeFunctionData({ abi: escrowAbi, functionName: 'topUpWithAuthorization', args: [channelId, amount, a.from, funding.salt!, BigInt(a.validAfter), BigInt(a.validBefore), a.nonce, funding.signature] })
+    } else throw new InvalidRequestError('Funding format mismatch.')
+    return data
+  }
   async function readChannel(id: Hex, call: TronTransport['call']) {
     const result = await call(escrow, encodeFunctionData({ abi: escrowAbi, functionName: 'channels', args: [id] }))
     const decoded = decodeAbiParameters([{ type: 'address' }, { type: 'address' }, { type: 'address' }, { type: 'address' },
@@ -112,23 +129,16 @@ export function createSessionAdapter(transport: TronTransport, escrowContract: s
         if (data.length < 64 || BigInt(`0x${data.slice(-64)}`) !== BigInt(amount)) throw new InvalidRequestError('Escrow deposit event amount mismatch.')
       }
     },
-    async fund(request, channelId, funding) {
-      const a = funding.authorization
-      const amount = BigInt('value' in a ? a.value : a.permitted.amount)
-      let data: Hex
-      if (funding.type === 'permit2' && 'permitted' in a) {
-        data = funding.action === 'open'
-          ? encodeFunctionData({ abi: escrowAbi, functionName: 'openWithPermit2', args: [request.recipient, request.currency, amount,
-            funding.salt!, funding.authorizedSigner ?? P.zeroAddress, a.from, BigInt(a.nonce), BigInt(a.deadline), funding.signature] })
-          : encodeFunctionData({ abi: escrowAbi, functionName: 'topUpWithPermit2', args: [channelId, amount, a.from, BigInt(a.nonce), BigInt(a.deadline), funding.signature] })
-      } else if ('value' in a) {
-        data = funding.action === 'open'
-          ? encodeFunctionData({ abi: escrowAbi, functionName: 'openWithAuthorization', args: [request.recipient, request.currency, amount,
-            funding.salt!, funding.authorizedSigner ?? P.zeroAddress, a.from, BigInt(a.validAfter), BigInt(a.validBefore), a.nonce, funding.signature] })
-          : encodeFunctionData({ abi: escrowAbi, functionName: 'topUpWithAuthorization', args: [channelId, amount, a.from, funding.salt!, BigInt(a.validAfter), BigInt(a.validBefore), a.nonce, funding.signature] })
-      } else throw new InvalidRequestError('Funding format mismatch.')
-      return (await send(data)).hash
+    async prepareFunding(request, channelId, funding) {
+      const data = fundingData(request, channelId, funding)
+      try { await transport.call(escrow, data) }
+      catch (cause) { throw simulationFailure(cause) }
+      const envelope = await transport.signTransaction(escrow, data)
+      const tx = await transport.inspectTransaction(envelope, P.normalizeAddress(transport.payer ?? ''))
+      if (!P.isSameAddress(tx.to, escrow) || tx.data.toLowerCase() !== data.toLowerCase()) throw new InvalidRequestError('Prepared transaction differs from the authorized escrow funding.')
+      return { hash: tx.hash, broadcast: () => transport.broadcast(envelope) }
     },
+    async fund(request, channelId, funding) { return (await send(fundingData(request, channelId, funding))).hash },
     async close(id, cumulative, signature) { return send(encodeFunctionData({ abi: escrowAbi, functionName: 'close', args: [id, BigInt(cumulative), signature] })) },
     async settle(id, cumulative, signature) { return send(encodeFunctionData({ abi: escrowAbi, functionName: 'settle', args: [id, BigInt(cumulative), signature] })) },
     contractSignature: createContractSignatureVerifier(transport),
@@ -179,7 +189,7 @@ export function createSessionWallet(transport: TronTransport, escrowContract: st
     if (!sign) throw new InvalidRequestError('Wallet typed-data signing required.')
     return sign(P.voucherTypedData({ chainId: transport.chainId, escrowContract: escrow, channelId, cumulativeAmount }))
   }
-  const fund = (request: S.Request, plan: Extract<S.PaymentPlan, { type: 'hash' }>, guard = () => {}, onFunded?: (payload: S.Payload) => Promise<void>) => {
+  const fund = (request: S.Request, plan: Extract<S.PaymentPlan, { type: 'hash' }>, guard = () => {}, onFunded?: (payload: S.Payload) => Promise<void>, recoverOnly = false) => {
     guard()
     const { chainId } = transport
     if (request.methodDetails.chainId !== chainId || !P.isSameAddress(request.methodDetails.escrowContract, escrow)) throw new InvalidRequestError('Wallet network or escrow mismatch.')
@@ -194,7 +204,7 @@ export function createSessionWallet(transport: TronTransport, escrowContract: st
     const key = `tron:wallet-funding:${JSON.stringify([chainId, escrow, payer, plan.action, ...scope])}`
     const binding = JSON.stringify([currency, recipient, amount, plan.action === 'open' ? plan.cumulativeAmount : '', authorizedSigner])
 
-    return executeWalletFunding({ store: fundingStore, key, binding, onFunded,
+    return executeWalletFunding({ store: fundingStore, key, binding, onFunded, recoverOnly,
       async prepare() {
         if (plan.action === 'topUp') return { ...plan }
         const salt = `0x${Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('')}` as Hex
@@ -237,6 +247,9 @@ export function createSessionWallet(transport: TronTransport, escrowContract: st
       const sign = action === 'topUp' ? transport.signTypedData : options.voucherSigner ?? transport.signTypedData
       if (!sign) throw new InvalidRequestError('Wallet request signing required.')
       return sign(data)
+    },
+    recoverFunding(request: S.Request, plan: Extract<S.PaymentPlan, { type: 'hash' }>, policy: S.ClientPolicy, onFunded: (payload: S.Payload) => Promise<void>) {
+      return fund(request, plan, () => S.assertClientPolicy(plan, policy), onFunded, true)
     },
     async open(request: S.Request, deposit: string, initialAmount: string, authorizedSigner = P.zeroAddress) {
       return fund(S.RequestSchema.parse(request), { action: 'open', type: 'hash', deposit, cumulativeAmount: initialAmount, authorizedSigner: P.normalizeAddress(authorizedSigner) })

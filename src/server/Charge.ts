@@ -30,8 +30,9 @@ export type ChargeParameters = {
 type Defaults = Pick<C.Request, 'currency' | 'recipient' | 'methodDetails'>
 const JournalSchema = z.object({
   version: z.literal(1), binding: P.Bytes32Schema,
-  status: z.enum(['pending', 'submitted', 'settled', 'failed']),
+  status: z.enum(['pending', 'submitted', 'settled', 'failed', 'releasing']),
   challenge: z.object({ id: z.string(), realm: z.string(), expires: z.optional(z.string()), request: C.RequestSchema }),
+  attempt: z.optional(z.string()), proofs: z.optional(z.array(z.string())), clientBroadcast: z.optional(z.boolean()),
   payer: z.optional(P.AddressSchema), hash: z.optional(P.Bytes32Schema), receipt: z.optional(Receipt.Schema), failure: z.optional(z.string()),
 })
 type Journal = z.infer<typeof JournalSchema>
@@ -83,16 +84,70 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
   function assertTerms(request: C.Request) {
     if (request.methodDetails.chainId !== adapter.chainId || !P.isSameAddress(request.currency, parameters.currency) || !P.isSameAddress(request.recipient, parameters.recipient)) throw rejected('Configured charge terms mismatch.')
   }
-  async function markSubmitted(key: string, binding: Hex, hash: Hex): Promise<void> {
+  async function claimProofs(journal: Journal) {
+    for (const proof of journal.proofs!) {
+      // A suspended installer can outlive its lease. Reclaim its marker only
+      // after the owner's journal is gone or has been replaced by another attempt.
+      type Owner = { binding?: string; challengeId?: string; attempt?: string }
+      let stale: string | undefined
+      for (;;) {
+        const owner = await store.update(proof, raw => {
+          const current = raw as Owner | null
+          if (current === null || (stale && current.attempt === stale)) {
+            return { op: 'set', value: { binding: journal.binding, challengeId: journal.challenge.id, attempt: journal.attempt }, result: null }
+          }
+          return { op: 'noop', result: current }
+        })
+        if (!owner || (owner.binding === journal.binding && owner.attempt === journal.attempt)) break
+        if (!owner.challengeId || !owner.attempt) throw rejected('Payment proof has already been consumed.')
+        const saved = await store.get(journalKey(owner.challengeId))
+        if (saved !== null && readJournal(saved).attempt === owner.attempt) throw rejected('Payment proof has already been consumed.')
+        stale = owner.attempt
+      }
+    }
+  }
+  async function release(key: string, journal: Journal) {
+    await store.update(key, raw => {
+      const current = readJournal(raw)
+      if (current.attempt !== journal.attempt || (current.status !== journal.status && current.status !== 'releasing')) throw new TransactionOutcomeUnknownError(journal.hash)
+      return { op: 'set', value: { ...current, status: 'releasing' }, result: undefined }
+    })
+    for (const proof of journal.proofs!) await store.update(proof, raw =>
+      (raw as { attempt?: string } | null)?.attempt === journal.attempt
+        ? { op: 'delete', result: undefined } : { op: 'noop', result: undefined })
+    await store.update(key, raw => raw !== null && readJournal(raw).attempt === journal.attempt
+      ? { op: 'delete', result: undefined } : { op: 'noop', result: undefined })
+  }
+  async function markSubmitted(key: string, journal: Journal) {
+    await store.update(key, raw => {
+      const current = readJournal(raw)
+      if (current.attempt !== journal.attempt || current.status !== 'pending') throw new TransactionOutcomeUnknownError(journal.hash)
+      return { op: 'set', value: { ...current, status: 'submitted' }, result: undefined }
+    })
+  }
+  async function recoverInstallation(key: string, journal: Journal) {
+    if (!journal.hash || !journal.proofs || !journal.attempt) throw new TransactionOutcomeUnknownError(journal.hash)
+    const unlock = await admission.acquire([key, ...journal.proofs])
     try {
-      await store.update(key, value => {
-        const current = readJournal(value)
-        if (current.binding !== binding) throw rejected('Payment credential does not match the reserved charge.')
-        return current.status === 'pending'
-          ? { op: 'set', value: { ...current, status: 'submitted', hash }, result: undefined }
-          : { op: 'noop', result: undefined }
-      })
-    } catch (error) { throw new TransactionOutcomeUnknownError(hash, error) }
+      const current = readJournal(await store.get(key))
+      if (current.attempt !== journal.attempt) throw new TransactionOutcomeUnknownError(journal.hash)
+      if (current.status === 'submitted') return await finish(key, current)
+      if (current.status === 'settled' && current.receipt) return current.receipt
+      if (current.status === 'failed') throw rejected(current.failure ?? 'Charge verification failed.')
+      if (current.status === 'releasing' || !current.clientBroadcast) {
+        // Only the submitted phase can have reached the broadcaster. A pending
+        // server-side installation can be rolled back without sending a payment.
+        await release(key, current)
+        throw new TransactionNotSubmittedError()
+      }
+      try { await claimProofs(current) }
+      catch (error) {
+        if (error instanceof Errors.VerificationFailedError) await release(key, current)
+        throw error
+      }
+      await markSubmitted(key, current)
+      return await finish(key, { ...current, status: 'submitted' })
+    } finally { await unlock() }
   }
   async function finish(key: string, journal: Journal, verified?: P.Settlement): Promise<Receipt.Receipt> {
     if (!journal.hash) throw new TransactionOutcomeUnknownError()
@@ -180,7 +235,7 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
         if (previous.binding !== binding) throw rejected('Payment credential does not match the reserved charge.')
         if (previous.status === 'settled') throw rejected('Challenge already used.')
         if (previous.status === 'failed') throw rejected(previous.failure ?? 'Charge verification failed.')
-        if (previous.status === 'pending') throw new TransactionOutcomeUnknownError()
+        if (previous.status === 'pending' || previous.status === 'releasing') throw new TransactionOutcomeUnknownError(previous.hash)
         // Terms/signature were validated before this exact credential was
         // reserved. Do not recheck consumed nonces, balance, or simulate it.
         return () => paymentBoundary(() => finish(key, previous))
@@ -223,7 +278,8 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
           const nonce = payload.type === 'permit2' ? payload.permit.nonce : payload.nonce
           proofKeys.push(`tron:charge:${adapter.chainId}:${payload.type}:${contract}:${payer}:${nonce}`)
         }
-        const journal: Journal = { version: 1, status: 'pending', binding,
+        const journal: Journal = { version: 1, status: 'pending', binding, hash: knownHash,
+          attempt: crypto.randomUUID(), proofs: proofKeys, clientBroadcast: payload.type === 'hash',
           challenge: { id: challenge.id, realm: challenge.realm, request, ...(challenge.expires ? { expires: challenge.expires } : {}) },
           ...(payer ? { payer } : {}) }
         const unlock = await admission.acquire([key, ...proofKeys], challenge.expires)
@@ -232,37 +288,27 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
             ? { op: 'set', value: journal, result: true }
             : { op: 'noop', result: false }))
           if (!reserved) throw new TransactionOutcomeUnknownError()
-          const owned: string[] = []
-          const release = async () => {
-            const released = await store.update(key, raw => {
-              if (!raw) return { op: 'noop', result: false }
-              const record = readJournal(raw)
-              return record.binding === binding && (record.status === 'pending' || record.status === 'submitted')
-                ? { op: 'delete', result: true } : { op: 'noop', result: false }
-            })
-            if (!released) return
-            for (const proof of owned) await store.update(proof, raw => (raw as { binding?: string } | null)?.binding === binding
-              ? { op: 'delete', result: undefined } : { op: 'noop', result: undefined })
-          }
-          for (const proof of proofKeys) {
-            const claimed = await store.update(proof, raw => raw === null
-              ? { op: 'set', value: { binding, challengeId: challenge.id }, result: true }
-              : { op: 'noop', result: false })
-            if (!claimed) { await release(); throw rejected('Payment proof has already been consumed.') }
-            owned.push(proof)
+          try { await claimProofs(journal) }
+          catch (error) {
+            if (error instanceof Errors.VerificationFailedError) {
+              await release(key, journal)
+              throw error
+            }
+            throw new TransactionOutcomeUnknownError(knownHash, error)
           }
           if (challenge.expires && Date.parse(challenge.expires) <= Date.now()) {
-            await release()
+            await release(key, journal)
             throw rejected('Challenge expired.')
           }
-          await markSubmitted(key, binding, knownHash)
+          try { await markSubmitted(key, journal) }
+          catch (cause) { throw new TransactionOutcomeUnknownError(knownHash, cause) }
           // Preserve known hashes on ambiguous submission errors, and only release
           // a reservation when the transport proves no transaction was submitted.
           let hash: Hex
           try { hash = payload.type === 'hash' ? payload.hash : P.TransactionIdSchema.parse(await prepared!.broadcast()) }
           catch (error) {
             if (error instanceof TransactionNotSubmittedError) {
-              await release()
+              await release(key, { ...journal, status: 'submitted' })
               throw rejected('Transaction was not submitted.')
             }
             throw new TransactionOutcomeUnknownError(knownHash, error)
@@ -315,7 +361,7 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
         assertTerms(journal.challenge.request)
         if (journal.status === 'settled' && journal.receipt) return journal.receipt
         if (journal.status === 'failed') throw rejected(journal.failure ?? 'Charge verification failed.')
-        if (journal.status !== 'submitted') throw new TransactionOutcomeUnknownError()
+        if (journal.status !== 'submitted') return await recoverInstallation(key, journal)
         return await finish(key, journal)
       } catch (error) {
         if (error instanceof Errors.PaymentError) throw error

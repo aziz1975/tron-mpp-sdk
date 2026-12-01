@@ -347,7 +347,7 @@ This shows `createConfiguredSession(...).serverAdapter(payeeSigner)`, where the 
 
 ### Session deployment configuration
 
-Deploy `TronPaymentChannel` from the separate [contract repository](../tron-mpp-sdk-contract/README.md), or use a compatible existing deployment on the intended network. Configure its token allowlist and Permit2 contract. Its close grace period must be at least 900 seconds.
+Deploy `TronPaymentChannel` from the separate [contract repository](../tron-mpp-sdk-contract/README.md), or use a compatible existing deployment on the intended network. Configure its token allowlist and Permit2 contract. Its close grace period must be at least 600 seconds.
 
 **For SDK maintainers building a release:** set each deployed escrow in the SDK repository's `.env` before building. Rename the old `TRON_SESSION_ESCROW_ADDRESS` key to `TRON_SESSION_ESCROW_ADDRESS_NILE` if it contains your Nile deployment.
 

@@ -114,13 +114,15 @@ export type Adapter = {
   canSettle?: boolean
   canPayFees?: () => Promise<boolean>
   checkConfiguration?: (currency: Address, permit2?: Address, authorization?: boolean) => Promise<void>
-  /** Must query the deployed contract; minimum permitted grace period is 900 seconds. */
+  /** Must query the deployed contract; minimum permitted grace period is 600 seconds. */
   gracePeriod: () => Promise<number>
   channel: (id: Hex) => Promise<Channel | null>
   /** Optional channel snapshot backed by the adapter's required confirmation depth. */
   confirmedChannel?: (id: Hex) => Promise<Channel | null>
   /** Require successful mined receipt plus a matching escrow event for this channel/action/amount. */
   verifyTransaction: (hash: Hex, action: 'open' | 'topUp', channelId: Hex, amount?: string) => Promise<void>
+  /** Sign and simulate only. The server persists hash before it calls broadcast. */
+  prepareFunding?: (request: Request, channelId: Hex, funding: Funding) => Promise<{ hash: Hex; broadcast: () => Promise<Hex> }>
   fund?: (request: Request, channelId: Hex, funding: Funding) => Promise<Hex>
   /** Return only after the operation succeeds at the required confirmation depth. */
   close: (channelId: Hex, cumulativeAmount: string, signature: Hex) => Promise<P.Settlement>
@@ -139,6 +141,9 @@ export type Wallet = {
   cleanup?: () => void | Promise<void>
   /** Sign the off-chain SessionRequest proof using the voucher signer, or funder for top-ups. */
   signRequest: (data: P.TypedData, action: Payload['action']) => Promise<Hex>
+  /** Confirm an existing wallet funding journal. Must never approve or submit a new deposit. */
+  recoverFunding?: (request: Request, plan: Extract<PaymentPlan, { type: 'hash' }>, policy: ClientPolicy,
+    onFunded: (payload: Payload) => Promise<void>) => Promise<Payload>
   /** Execute exactly this validated unsigned plan; enforce policy before signing or funding. */
   createPayload: (request: Request, plan: PaymentPlan, policy: ClientPolicy,
     /** Finalize the credential before releasing any saved client-funded submission. */

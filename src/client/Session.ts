@@ -44,7 +44,7 @@ export function session(parameters: SessionParameters) {
   if (!recipients.length) throw new Error('Configure at least one trusted session recipient.')
   P.Uint128Schema.parse(parameters.maxCumulativeAmount)
   type Challenge = S.Challenge & { method: 'tron'; intent: 'session' }
-  async function createCredential(challenge: Challenge, voucherOnly = false) {
+  async function createCredential(challenge: Challenge, voucherOnly = false): Promise<string> {
     const request = S.RequestSchema.parse(challenge.request)
     if (!recipients.some(recipient => P.isSameAddress(recipient, request.recipient))) throw new Error('Session recipient is not allowed.')
     if (!parameters.chainIds.includes(request.methodDetails.chainId) ||
@@ -65,10 +65,23 @@ export function session(parameters: SessionParameters) {
       if (BigInt(channel.settled) > BigInt(channel.deposit)) throw new Error('Invalid channel balance.')
       return channel
     }
+    const automaticKey = !parameters.preparePayment ? `${key(P.challengeHash(challenge))}:fund:${keccak256(toBytes(PaymentRequest.serialize(request)))}` : undefined
+    const prior = automaticKey ? await receipts.get(automaticKey) : null
+    type FundingAttempt = { attempt?: string; plan?: S.PaymentPlan; totalDeposit?: string; credential?: string }
+    const saved = prior as FundingAttempt | string | null
+    const cached = typeof saved === 'string' ? saved : saved?.credential
+    let savedPlan = typeof saved === 'object' && saved?.plan ? S.PaymentPlanSchema.parse(saved.plan) : undefined
+    if (cached && !savedPlan) {
+      // Existing stores saved only the wire credential. A hash open records
+      // its amount on chain, while other funding payloads include the amount.
+      const payload = S.PayloadSchema.parse(Credential.deserialize(cached).payload)
+      savedPlan = S.PaymentPlanSchema.parse(payload.action === 'open' && payload.type === 'hash'
+        ? { ...payload, deposit: (await readChannel(payload.channelId, true)).deposit } : payload)
+    }
     const resume = request.methodDetails.channelId
     const channel = resume ? await readChannel(resume, true, false) : undefined
     const acceptedCumulative = resume ? P.Uint128Schema.parse(await receipts.get(key(resume)) ?? '0') : '0'
-    const plan = S.PaymentPlanSchema.parse(parameters.preparePayment
+    const plan = savedPlan ?? S.PaymentPlanSchema.parse(parameters.preparePayment
       ? await parameters.preparePayment({ ...challenge, request: structuredClone(request), acceptedCumulative, channel: channel ? { ...channel } : undefined })
       : planSessionPayment({ ...challenge, request }, parameters.payer, channel, acceptedCumulative, policy.maxDeposit!))
     if (voucherOnly && plan.action !== 'voucher') throw new Error('Expected a voucher control update.')
@@ -79,17 +92,20 @@ export function session(parameters: SessionParameters) {
     if ('type' in plan && !(request.methodDetails.credentialTypes ?? ['hash']).includes(plan.type)) throw new Error('Session credential type not advertised.')
     if (resume && (!('channelId' in plan) || plan.channelId !== resume || plan.action === 'open' || (plan.action === 'voucher' && plan.deposit?.action === 'open'))) throw new Error('Resume channel mismatch.')
     if (plan.action === 'open') S.assertOpeningPlan(request, plan)
-    if ('channelId' in plan && plan.action !== 'open' && !(plan.action === 'voucher' && plan.deposit?.action === 'open')) {
+    let totalDeposit = typeof saved === 'object' ? saved?.totalDeposit : undefined
+    if (totalDeposit && BigInt(totalDeposit) > BigInt(policy.maxDeposit!)) throw new Error('Deposit exceeds client deposit limit.')
+    if (!savedPlan && 'channelId' in plan && plan.action !== 'open' && !(plan.action === 'voucher' && plan.deposit?.action === 'open')) {
       const current = await readChannel(plan.channelId, plan.action === 'topUp' || plan.action === 'close', plan.action !== 'topUp' || plan.type === 'hash')
       const funding = plan.action === 'voucher' ? plan.deposit : undefined
       const additional = plan.action === 'topUp' ? BigInt(plan.additionalDeposit) : funding ? BigInt('value' in funding.authorization ? funding.authorization.value : funding.authorization.permitted.amount) : 0n
       const deposit = BigInt(current.deposit) + additional
       if (deposit >= 1n << 128n) throw new Error('Deposit exceeds uint128.')
       if ('cumulativeAmount' in plan && BigInt(plan.cumulativeAmount) > deposit) throw new Error('Voucher exceeds the channel deposit.')
+      if (additional > 0n) totalDeposit = deposit.toString()
       if (additional > 0n && deposit > BigInt(policy.maxDeposit!)) throw new Error('Deposit exceeds client deposit limit.')
       if (plan.action === 'voucher' && deposit - (resume ? BigInt(current.settled) : 0n) < BigInt(request.amount)) throw new Error('Channel deposit does not cover one service unit.')
     }
-    S.assertClientPolicy(plan, policy)
+    if (cached) return cached
     if (typeof wallet.signRequest !== 'function') throw new Error('Session wallet must support request signing.')
     const serialize = async (input: S.Payload) => {
       const payload = S.PayloadSchema.parse(input)
@@ -104,25 +120,50 @@ export function session(parameters: SessionParameters) {
       return Credential.serialize(Credential.from({ challenge, payload: authorized, source: P.formatSource(parameters.payer, request.methodDetails.chainId) }))
     }
     const automaticFunding = !parameters.preparePayment && (plan.action === 'open' || plan.action === 'topUp' || (plan.action === 'voucher' && plan.deposit))
-    const operationKey = automaticFunding ? `${key(P.challengeHash(challenge))}:fund:${keccak256(toBytes(PaymentRequest.serialize(request)))}` : undefined
-    if (operationKey) {
-      const prior = await receipts.update(operationKey, current => current === null
-        ? { op: 'set', value: { pending: true }, result: null }
-        : { op: 'noop', result: current })
-      if (typeof prior === 'string') return prior
-      if (prior !== null) throw new TransactionOutcomeUnknownError()
+    const operationKey = automaticFunding ? automaticKey : undefined
+    const attempt = typeof saved === 'object' && saved ? saved.attempt : crypto.randomUUID()
+    const recovering = prior !== null && !!operationKey
+    if (operationKey && !recovering) {
+      const installed = await receipts.update(operationKey, current => current === null
+        ? { op: 'set', value: { pending: true, attempt, plan, ...(totalDeposit ? { totalDeposit } : {}) }, result: true }
+        : { op: 'noop', result: false })
+      if (!installed) return createCredential(challenge, voucherOnly)
     }
+    if (recovering && (!wallet.recoverFunding || fundingType !== 'hash')) throw new TransactionOutcomeUnknownError()
     let credential: string | undefined
     const complete = async (funded: S.Payload) => {
       credential = await serialize(funded)
-      if (operationKey) await receipts.put(operationKey, credential)
+      if (operationKey) {
+        const signed = credential
+        credential = await receipts.update(operationKey, current => {
+          const entry = current as FundingAttempt | string | null
+          if (typeof entry === 'string') return { op: 'noop', result: entry }
+          if (!entry || entry.attempt !== attempt) throw new TransactionOutcomeUnknownError()
+          if (entry.credential) return { op: 'noop', result: entry.credential }
+          return { op: 'set', value: { ...entry, pending: false, plan, credential: signed }, result: signed }
+        })
+      }
     }
     try {
-      const payload = await wallet.createPayload(request, plan, policy, complete)
+      const payload = recovering && 'type' in plan && plan.type === 'hash'
+        ? await wallet.recoverFunding!(request, plan, policy, complete)
+        : await wallet.createPayload(request, plan, policy, complete)
       if (credential === undefined) await complete(payload)
       return credential!
     } catch (error) {
-      if (operationKey && (error instanceof TransactionNotSubmittedError || error instanceof TransactionRevertedError || fundingType !== 'hash')) await receipts.delete(operationKey)
+      // Another worker may have confirmed and released the wallet journal while we waited.
+      if (operationKey) {
+        const finished = await receipts.get(operationKey) as FundingAttempt | string | null
+        if (typeof finished === 'string') return finished
+        if (finished?.credential) return finished.credential
+        if (error instanceof TransactionNotSubmittedError || error instanceof TransactionRevertedError || fundingType !== 'hash') {
+          await receipts.update(operationKey, raw => {
+            const entry = raw as FundingAttempt | string | null
+            return entry && typeof entry !== 'string' && !entry.credential && entry.attempt === attempt
+              ? { op: 'delete', result: undefined } : { op: 'noop', result: undefined }
+          })
+        }
+      }
       throw error
     }
   }

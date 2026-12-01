@@ -14,7 +14,9 @@ export class ChargeReservations {
 
   async acquire(keys: string[], expires?: string): Promise<() => Promise<void>> {
     const attempt = crypto.randomUUID()
-    const until = expires ? Date.parse(expires) : Number.MAX_SAFE_INTEGER
+    // Installation and crash cleanup hold a bounded lease. Settlement is fenced by
+    // the journal transition and proof ownership as well.
+    const until = Math.min(expires ? Date.parse(expires) : Infinity, Date.now() + 60_000)
     await this.store.update(this.key, raw => {
       const now = Date.now()
       const entries = Entries.parse(raw ?? []).filter(entry => entry.until > now)

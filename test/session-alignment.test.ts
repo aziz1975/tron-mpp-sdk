@@ -28,7 +28,8 @@ const id = P.computeChannelId({ payer: account.address, payee: recipient, token,
 function fixture() {
   const request: S.Request = { amount: '1', currency: token, recipient, methodDetails: { chainId, escrowContract: escrow, credentialTypes: ['hash'], minVoucherDelta: '10' } }
   const chain: S.Channel = { payer: account.address, payee: recipient, token, authorizedSigner: P.zeroAddress, deposit: '200', settled: '0', closeRequestedAt: '0', finalized: false }
-  const adapter: S.Adapter = { chainId, escrowContract: escrow, channel: vi.fn(async () => ({ ...chain })), gracePeriod: async () => 900,
+  const adapter: S.Adapter = { chainId, escrowContract: escrow,
+    prepareFunding: async (...args) => ({ hash, broadcast: () => adapter.fund!(...args) }), channel: vi.fn(async () => ({ ...chain })), gracePeriod: async () => 900,
     verifyTransaction: vi.fn(async () => {}), fund: vi.fn(async () => hash),
     close: vi.fn(async (_id, amount) => { chain.finalized = true; chain.settled = amount; return { hash } }), settle: vi.fn(async () => ({ hash })) }
   const store = Store.memory()
@@ -91,14 +92,15 @@ describe('sponsored funding expiry and recovery', () => {
     await expect(f.manager.accept(f.request, changed)).rejects.toThrow(/differs/)
     expect(f.adapter.verifyTransaction).not.toHaveBeenCalled()
   })
-  it('retains an unresolved hashless reservation after expiry', async () => {
+  it('confirms the prepared hash after expiry when broadcast acknowledgement was lost', async () => {
     vi.useFakeTimers()
     const f = fixture(), signed = await funding(f, 'permit2')
     const payload = S.PayloadSchema.parse({ ...signed, channelId: id, cumulativeAmount: '100', voucherSignature: (await f.voucher()).signature })
     f.adapter.fund = vi.fn(async () => { throw new Error('RPC disconnected') })
     await expect(f.manager.accept(f.request, payload)).rejects.toMatchObject({ status: 503 })
     vi.setSystemTime(Date.now() + 61_000)
-    await expect(f.manager.accept(f.request, payload)).rejects.toMatchObject({ status: 503 })
+    await expect(f.manager.accept(f.request, payload)).resolves.toMatchObject({ acceptedCumulative: '100' })
+    expect(f.adapter.verifyTransaction).toHaveBeenCalledWith(hash, 'open', id, '200')
     expect(f.adapter.fund).toHaveBeenCalledTimes(1)
   })
   it('reconciles a known funding submission without accepting a voucher or serving a request', async () => {
@@ -297,6 +299,31 @@ describe('session client policy before wallet execution', () => {
     expect(restarted.adapter.verifyTransaction).toHaveBeenCalledWith(hash, 'open', pending.channelId, plan.deposit)
     expect(t.send).toHaveBeenCalledTimes(2)
     expect(t.signTypedData).toHaveBeenCalledTimes(2)
+  })
+  it.each(['open', 'topUp'] as const)('recovers an automatic hash %s after a timeout and restart', async action => {
+    const f = fixture(), t = transport(), fundingStore = Store.memory(), receiptStore = Store.memory()
+    if (action === 'topUp') {
+      f.request.methodDetails.channelId = id
+      f.chain.deposit = '2'
+    }
+    const make = (maxDeposit = '200') => {
+      const wallet = createSessionWallet(t, escrow, { fundingStore })
+      wallet.adapter.channel = async () => ({ ...f.chain })
+      const method = clientSession({ chainIds: [chainId], currencies: [token], recipients: [recipient], escrowContracts: [escrow],
+        payer: account.address, wallet, receiptStore, maxDeposit, maxUnitAmount: '1', maxCumulativeAmount: '200' })
+      return { wallet, method }
+    }
+    const c = f.challenge(), first = make()
+    first.wallet.adapter.verifyTransaction = async () => { throw new Error('Node timeout') }
+    await expect(first.method.createCredential({ challenge: c })).rejects.toMatchObject({ hash })
+    f.chain.deposit = '10' // The deposit landed while the first client awaited confirmation.
+    const restarted = make()
+    restarted.wallet.adapter.verifyTransaction = vi.fn(async () => {})
+    const returned = await restarted.method.createCredential({ challenge: c })
+    expect(Credential.deserialize(returned).payload).toMatchObject({ action, hash })
+    expect(await restarted.method.createCredential({ challenge: c })).toBe(returned)
+    await expect(make('5').method.createCredential({ challenge: c })).rejects.toThrow(/deposit limit/i)
+    expect(t.send).toHaveBeenCalledTimes(2) // One approval and one deposit.
   })
   it('allows a new funding attempt after a confirmed revert', async () => {
     const f = fixture(), t = transport(), wallet = createSessionWallet(t, escrow)
