@@ -226,7 +226,7 @@ describe('TRC-20 charge', () => {
     const method = serverCharge({ store: Store.memory(), adapter: a, chainId, currency: token, recipient, credentialTypes: ['hash'], authorizeHash: () => account.address })
     const v = verification(challenge(), { type: 'hash', hash })
     await expect(method.verify(v)).rejects.toMatchObject({ status: 500 })
-    await expect(method.verify(v)).resolves.toMatchObject({ reference: hash })
+    await expect(method.verify(v)).resolves.toMatchObject({ reference: hash.slice(2) })
   })
   it('preserves an uncertain submission reservation instead of charging twice', async () => {
     const a = adapter()

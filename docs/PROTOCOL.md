@@ -55,18 +55,17 @@ import { createTronWebTransport, createChargeAdapter } from '@trondao/tron-mpp-s
 // relayerTronWeb holds the submitting account; bind it to the correct node.
 const transport = createTronWebTransport(relayerTronWeb, { chainId: chains.nile })
 const adapter = createChargeAdapter(transport, { minConfirmations: 1 })
-const payment = Mppx.create({
-  secretKey: process.env.MPP_SECRET_KEY!,
-  methods: [tron.charge({
-    adapter,
-    chainId: chains.nile,
-    currency: tokenAddress,
-    recipient: merchantAddress,
-    credentialTypes: ['permit2', 'transaction'],
-    permit2: { address: deployedPermit2Address, spender: relayerAddress },
-    store: Store.redis(redisWithAtomicUpdate),
-  })],
+const chargeMethod = tron.charge({
+  adapter,
+  chainId: chains.nile,
+  currency: tokenAddress,
+  recipient: merchantAddress,
+  credentialTypes: ['permit2', 'transaction'],
+  permit2: { address: deployedPermit2Address, spender: relayerAddress },
+  store: Store.redis(redisWithAtomicUpdate),
 })
+await chargeMethod.ready
+const payment = Mppx.create({ secretKey: process.env.MPP_SECRET_KEY!, methods: [chargeMethod] })
 // All route amounts are token ATOMIC units.
 const paid = payment.charge({ amount: '1250000', externalId: 'invoice-42' })
 
@@ -128,7 +127,7 @@ with the authenticated wallet. For HTTP integrations, `capturedRequest` supplies
 request's headers and URL for application authentication. Use a shared persistent
 atomic store to keep transaction replay protection across server instances or restarts.
 
-The transaction credential carries hex-encoded signed protobuf bytes. Transaction IDs accept 32-byte hex with or without a `0x` prefix. The SDK emits decimal payer DIDs and accepts the historical hexadecimal chain reference. Permit2 requires a payer DID. Hash charges use the identity returned by the order authorizer even when a credential omits its payer DID.
+The transaction credential carries hex-encoded signed protobuf bytes. Charge credentials and receipts emit transaction IDs as 64 lowercase hex characters. The server accepts transaction IDs with or without a `0x` prefix. The SDK emits decimal payer DIDs and accepts the historical hexadecimal chain reference. Permit2 requires a payer DID. Hash charges use the identity returned by the order authorizer even when a credential omits its payer DID.
 
 The built-in transport checks the endpoint's genesis block and the currency contract before offering a charge. Permit2 defaults to the published mainnet or Nile deployment when `permit2.spender` is configured. Set `permit2.address` on both sides for a private deployment. The default confirmation policy uses the first included successful transaction. Use `createChargeAdapter(transport, { solidified: true })` to require the solidity node's receipt.
 
@@ -351,6 +350,7 @@ after challenge expiry:
 
 ```ts
 const chargeMethod = tron.charge({ adapter, chainId, currency, recipient, store })
+await chargeMethod.ready
 const receipt = await chargeMethod.reconcile(challengeId)
 ```
 

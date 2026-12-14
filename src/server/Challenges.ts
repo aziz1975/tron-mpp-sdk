@@ -32,12 +32,13 @@ async function remember(store: Store.AtomicStore, challenge: Challenge.Challenge
 }
 
 /** Persist the exact issued auth-params before exposing an HTTP challenge. */
-export function challengeTransport(store: Store.AtomicStore, limit = defaultLimit, available?: () => Promise<boolean>): Transport.Http {
+export function challengeTransport(store: Store.AtomicStore, limit = defaultLimit, available?: () => Promise<boolean>, configured?: Promise<boolean>): Transport.Http {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('maxIssuedChallengesPerBucket must be a positive safe integer.')
   const http = Transport.http()
   return {
     ...http,
     async respondChallenge(options) {
+      if (configured && !await configured) return Response.json({ error: 'Charge configuration failed.' }, { status: 500 })
       if (!options.error && available && !await available()) return Response.json({ error: 'Payment resources unavailable.' }, { status: 503, headers: { 'Retry-After': '60' } })
       const expires = Date.parse(options.challenge.expires ?? '')
       if (!Number.isFinite(expires) || expires <= Date.now()) return Response.json({ error: 'A finite future challenge expiry is required.' }, { status: 500 })

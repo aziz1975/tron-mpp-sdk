@@ -65,7 +65,7 @@ const payerTransport = createTronWebTransport(walletTronWeb, {
 })
 ```
 
-Charges and explicitly configured session adapters support both networks. The configured session helpers use the deployments embedded in the build. The example release configuration embeds Nile only. If your app reads `TRON_FULL_HOST` from its environment, pair that endpoint with the matching chain ID. The endpoint determines where reads and transactions go. The configured chain ID is used in payment challenges, typed-data signing, and escrow selection. The transport trusts the chain ID you pass. At startup, check the endpoint's [`eth_chainId`](https://developers.tron.network/reference/eth_chainid) and reject a mismatch before enabling payments. Expect `0xcd8690dc` for Nile or `0x2b6653dc` for Mainnet.
+Charges and explicitly configured session adapters support both networks. The configured session helpers use the deployments embedded in the build. The example release configuration embeds Nile only. If your app reads `TRON_FULL_HOST` from its environment, pair that endpoint with the matching chain ID. The endpoint determines where reads and transactions go. The configured chain ID is used in payment challenges, typed-data signing, and escrow selection. For charge servers, await `chargeMethod.ready` before opening the HTTP listener. The built-in adapter verifies the endpoint’s chain ID and checks that the currency is a deployed contract.
 
 ## Credential Types
 
@@ -155,6 +155,7 @@ const chargeMethod = tron.charge({
   permit2: { address: permit2Address, spender: relayerAddress },
   store: Store.redis(redisWithAtomicUpdate),
 })
+await chargeMethod.ready
 const payment = Mppx.create({
   secretKey: process.env.MPP_SECRET_KEY!,
   methods: [chargeMethod],

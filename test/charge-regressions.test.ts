@@ -59,6 +59,31 @@ function fixture(type: C.CredentialType = 'transaction', store: Store.AtomicStor
 }
 afterEach(() => vi.useRealTimers())
 
+describe('charge startup', () => {
+  it('rejects an unsupported chain ID at construction', () => {
+    const { parameters, a } = fixture()
+    const unknown = chainId + 1
+    expect(() => serverCharge({ ...parameters, chainId: unknown, adapter: { ...a, chainId: unknown } })).toThrow(/unsupported TRON chainId/i)
+  })
+  it('starts configuration checks before traffic and shares their result with the route', async () => {
+    const { parameters, a } = fixture()
+    let refuse!: (error: Error) => void
+    const checkConfiguration = vi.fn(() => new Promise<void>((_, reject) => { refuse = reject }))
+    const method = serverCharge({ ...parameters, adapter: { ...a, checkConfiguration } })
+    await Promise.resolve()
+    expect(checkConfiguration).toHaveBeenCalledWith(token, false)
+    const route = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', methods: [method] }).charge({ amount: '100' })
+    const response = route(new Request('https://api.test/paid'))
+    refuse(new Error('TRON endpoint chain ID mismatch.'))
+    await expect(method.ready).rejects.toThrow(/chain ID mismatch/)
+    const result = await response
+    if (result.status === 200) throw new Error('Expected a startup failure.')
+    expect(result.challenge.status).toBe(500)
+    expect(result.challenge.headers.has('WWW-Authenticate')).toBe(false)
+    expect(checkConfiguration).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('charge client payment policy', () => {
   it('emits Base58 challenge terms and rejects invalid split offers before issuance', async () => {
     const f = fixture('permit2')
@@ -102,6 +127,7 @@ describe('charge client payment policy', () => {
     const method = client(f.a, [recipient], ['hash'])
     const first = await method.createCredential({ challenge: echo(f.c) })
     const second = await method.createCredential({ challenge: echo(f.c) })
+    expect(Credential.deserialize(first).payload).toEqual({ type: 'hash', hash: hash.slice(2) })
     expect(Credential.deserialize(second).payload).toEqual(Credential.deserialize(first).payload)
     expect(f.a.createTransaction).toHaveBeenCalledTimes(1)
   })
@@ -167,7 +193,7 @@ describe('charge settlement recovery', () => {
       const c = { ...challenge('hash'), id: 'second' }
       await expect(second.verify(verification(c, { type: 'hash', hash }))).rejects.toMatchObject({ status: 402 })
     } finally { finish() }
-    expect(await first).toMatchObject({ reference: hash })
+    expect(await first).toMatchObject({ reference: hash.slice(2) })
   })
   it('persists a prepared hash before broadcast and reconciles after losing the RPC response', async () => {
     const f = fixture()
@@ -180,7 +206,7 @@ describe('charge settlement recovery', () => {
     expect(await f.store.get(journalKey(f.c.id))).toBeNull()
     expect(broadcast).not.toHaveBeenCalled()
     await expect(method.verify(verification(f.c))).rejects.toMatchObject({ status: 503, hash })
-    await expect(serverCharge(f.parameters).reconcile(f.c.id)).resolves.toMatchObject({ reference: hash })
+    await expect(serverCharge(f.parameters).reconcile(f.c.id)).resolves.toMatchObject({ reference: hash.slice(2) })
     expect(broadcast).toHaveBeenCalledTimes(1)
   })
   it('recovers Permit2 settlement after its nonce was consumed and the token balance changed', async () => {
@@ -191,7 +217,7 @@ describe('charge settlement recovery', () => {
     await expect(f.method.verify(verification(f.c, payload))).rejects.toMatchObject({ status: 503 })
     f.a.nonceUsed.mockResolvedValue(true)
     f.a.tokenState.mockResolvedValue({ balance: 0n, allowance: 0n })
-    await expect(serverCharge(f.parameters).verify(verification(f.c, payload))).resolves.toMatchObject({ reference: hash })
+    await expect(serverCharge(f.parameters).verify(verification(f.c, payload))).resolves.toMatchObject({ reference: hash.slice(2) })
     expect(f.a.submit).toHaveBeenCalledTimes(1)
     expect(f.a.simulate).toHaveBeenCalledTimes(1)
   })
@@ -199,7 +225,7 @@ describe('charge settlement recovery', () => {
     const f = fixture()
     f.a.verify.mockRejectedValueOnce(new TransactionOutcomeUnknownError(hash))
     await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 503, hash })
-    await expect(serverCharge(f.parameters).verify(verification(f.c))).resolves.toMatchObject({ reference: hash })
+    await expect(serverCharge(f.parameters).verify(verification(f.c))).resolves.toMatchObject({ reference: hash.slice(2) })
     expect(f.a.submit).toHaveBeenCalledTimes(1)
     expect(f.a.simulate).toHaveBeenCalledTimes(1)
     expect(f.a.verify).toHaveBeenCalledTimes(2)
@@ -213,7 +239,11 @@ describe('charge settlement recovery', () => {
     vi.useFakeTimers()
     vi.setSystemTime(Date.now() + 180_000)
     const receipt = await serverCharge(f.parameters).reconcile(f.c.id)
-    expect(receipt).toMatchObject({ reference: hash, challengeId: f.c.id })
+    expect(receipt).toMatchObject({ reference: hash.slice(2), challengeId: f.c.id })
+    expect(await f.method.reconcile(f.c.id)).toEqual(receipt)
+    const key = journalKey(f.c.id)
+    const saved = await f.store.get(key) as Record<string, unknown>
+    await f.store.put(key, { ...saved, receipt: { ...receipt, reference: hash } })
     expect(await f.method.reconcile(f.c.id)).toEqual(receipt)
     expect(f.a.submit).toHaveBeenCalledTimes(1)
     expect(f.a.verify).toHaveBeenCalledTimes(1)
@@ -232,7 +262,7 @@ describe('charge settlement recovery', () => {
     f.a.submit.mockRejectedValueOnce(new TransactionNotSubmittedError())
     await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 402 })
     expect(await f.store.get(journalKey(f.c.id))).toBeNull()
-    await expect(f.method.verify(verification(f.c))).resolves.toMatchObject({ reference: hash })
+    await expect(f.method.verify(verification(f.c))).resolves.toMatchObject({ reference: hash.slice(2) })
     expect(f.a.submit).toHaveBeenCalledTimes(2)
   })
   it('rejects a different signed credential or source against a submitted payment', async () => {
@@ -267,7 +297,7 @@ describe('charge settlement recovery', () => {
     } }
     const f = fixture('transaction', store)
     await expect(f.method.verify(verification(f.c))).rejects.toMatchObject({ status: 500 })
-    await expect(serverCharge(f.parameters).verify(verification(f.c))).resolves.toMatchObject({ reference: hash })
+    await expect(serverCharge(f.parameters).verify(verification(f.c))).resolves.toMatchObject({ reference: hash.slice(2) })
     expect(f.a.submit).toHaveBeenCalledTimes(1)
   })
   it('does not release a charge with a confirmed reverted transaction or resubmit on reconciliation', async () => {
@@ -321,11 +351,11 @@ describe('charge settlement recovery', () => {
     await expect(f.method.verify(verification(f.c, payload))).rejects.toThrow()
     expect(await store.get(journalKey(f.c.id))).toMatchObject({ hash, status: 'pending' })
     const restarted = serverCharge(f.parameters)
-    if (type === 'hash') await expect(restarted.reconcile(f.c.id)).resolves.toMatchObject({ reference: hash })
+    if (type === 'hash') await expect(restarted.reconcile(f.c.id)).resolves.toMatchObject({ reference: hash.slice(2) })
     else {
       await expect(restarted.reconcile(f.c.id)).rejects.toBeInstanceOf(TransactionNotSubmittedError)
       expect(f.a.submit).not.toHaveBeenCalled()
-      await expect(restarted.verify(verification(f.c, payload))).resolves.toMatchObject({ reference: hash })
+      await expect(restarted.verify(verification(f.c, payload))).resolves.toMatchObject({ reference: hash.slice(2) })
     }
   })
   it('preserves a known transaction hash in the error if saving submission state fails', async () => {
@@ -349,7 +379,7 @@ describe('optional charge source', () => {
     const header = await client(f.a, [recipient], [type]).createCredential({ challenge: echo(f.c) })
     const payload = C.PayloadSchema.parse(Credential.deserialize(header).payload)
     const options = verification(f.c, payload, '')
-    await expect(f.method.verify(options)).resolves.toMatchObject({ reference: hash })
+    await expect(f.method.verify(options)).resolves.toMatchObject({ reference: hash.slice(2) })
     if (type === 'hash') expect(f.a.verify).toHaveBeenCalledWith(hash, expect.anything(), account.address)
     else expect(f.a.submit).toHaveBeenCalledWith(expect.anything(), expect.anything(), account.address)
   })
@@ -415,6 +445,27 @@ describe('hash charge authorization', () => {
 })
 
 describe('signed transaction submission outcomes', () => {
+  it('accepts false transfer output while enforcing balance, Energy and VM execution', async () => {
+    const word = (n: bigint) => n.toString(16).padStart(64, '0')
+    const data = encodeFunctionData({ abi: parseAbi(['function transfer(address,uint256)']), functionName: 'transfer', args: [recipient, 100n] })
+    let balance = 100n
+    let status = 'SUCCESS'
+    const wallet = {
+      defaultAddress: {},
+      fullNode: { request: async (_path: string, body: { data: string }) => body.data === data.slice(2)
+        ? { result: { result: true }, energy_used: 10, constant_result: [word(0n)], transaction: { ret: [{ contractRet: status }] } }
+        : { result: { result: true }, constant_result: [word(balance)] } },
+      trx: { getChainParameters: async () => [{ key: 'getEnergyFee', value: 2 }] },
+    } as unknown as TronWeb
+    const transport = createTronWebTransport(wallet, { chainId })
+    const check = (limit = 20) => transport.checkTransfer!(token, data, account.address, limit)
+    await expect(check()).resolves.toBeUndefined()
+    await expect(check(19)).rejects.toThrow(/fee_limit/)
+    balance = 99n
+    await expect(check()).rejects.toThrow(/Insufficient token balance/)
+    status = 'OUT_OF_ENERGY'
+    await expect(check()).rejects.toThrow(/ran out of Energy/)
+  })
   it.each(['timeout', 'duplicate', 'rejected'] as const)('classifies a %s broadcast and retains its known hash when uncertain', async outcome => {
     const sendRawTransaction = outcome === 'timeout'
       ? vi.fn(async () => { throw new Error('RPC timeout') })
@@ -476,7 +527,7 @@ describe('charge HTTP error responses', () => {
     const f = await httpFixture()
     const accepted = await f.route(f.makeRequest({ type: 'hash', hash }))
     if (accepted.status !== 200) throw new Error('Expected success')
-    expect(Receipt.fromResponse(accepted.withReceipt(new Response('paid')))).toMatchObject({ reference: hash })
+    expect(Receipt.fromResponse(accepted.withReceipt(new Response('paid')))).toMatchObject({ reference: hash.slice(2) })
     const replay = await f.route(f.makeRequest({ type: 'hash', hash }))
     if (replay.status !== 402) throw new Error('Expected rejection')
     expect(replay.challenge.status).toBe(402)
@@ -500,7 +551,7 @@ describe('charge HTTP error responses', () => {
     expect(uncertain.challenge.headers.has('Payment-Receipt')).toBe(false)
     const recovered = await route(makeRequest())
     if (recovered.status !== 200) throw new Error('Expected successful recovery')
-    expect(Receipt.fromResponse(recovered.withReceipt(new Response('paid')))).toMatchObject({ reference: hash, challengeId: c.id })
+    expect(Receipt.fromResponse(recovered.withReceipt(new Response('paid')))).toMatchObject({ reference: hash.slice(2), challengeId: c.id })
     expect(f.a.submit).toHaveBeenCalledTimes(1)
   })
 })

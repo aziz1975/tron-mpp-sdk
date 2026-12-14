@@ -1,4 +1,5 @@
-import { encodeFunctionData, hexToString, parseAbi, type Address, type Hex } from 'viem'
+import { decodeFunctionData, encodeFunctionData, hexToString, parseAbi, type Address, type Hex } from 'viem'
+import { tokenAbi } from './Token.js'
 import { decodeSignedTransaction, encodeSignedTransaction } from './Transaction.js'
 import type { TronWeb } from 'tronweb'
 import { Errors } from 'mppx'
@@ -65,7 +66,7 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
     })
     if (!allowed) throw new Errors.VerificationFailedError({ reason: 'Signatures do not satisfy the current account permission.' })
   }
-  async function constantCall(to: Address, data: Hex, from = owner, solidified = false) {
+  async function simulateCall(to: Address, data: Hex, from = owner, solidified = false) {
     // TronWeb's builder throws on result.message and discards constant_result,
     // including Solidity custom-error data. Preserve the raw node response.
     const node = solidified ? tronWeb.solidityNode : tronWeb.fullNode
@@ -78,19 +79,33 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
     }, 'post')
     let message = result.result?.message ?? ''
     if (/^(?:[0-9a-fA-F]{2})+$/.test(message)) message = hexToString(`0x${message}`)
+    if (result.transaction?.ret?.some(r => r.contractRet === 'OUT_OF_ENERGY') || /out[ _]of[ _]energy/i.test(message)) {
+      throw new Errors.VerificationFailedError({ reason: 'Contract simulation ran out of Energy.' })
+    }
     if (result.result?.code === 'CONTRACT_EXE_ERROR' || /\brevert(?:ed)?\b/i.test(message) || result.transaction?.ret?.some(r => r.contractRet === 'REVERT')) {
       const output = result.constant_result?.[0] ?? ''
       throw new ContractCallRevertedError(/^(?:[0-9a-fA-F]{2})*$/.test(output) ? `0x${output}` : '0x')
     }
-    if (!result.result?.result || !result.constant_result?.length) throw new Error('Contract simulation/read failed.')
-    return { output: `0x${result.constant_result[0]}` as Hex, energy: result.energy_used }
+    if (!result.result?.result || result.transaction?.ret?.some(r => r.contractRet && r.contractRet !== 'SUCCESS')) throw new Error('Contract simulation/read failed.')
+    return result
+  }
+  async function constantCall(to: Address, data: Hex, from = owner, solidified = false): Promise<Hex> {
+    const result = await simulateCall(to, data, from, solidified)
+    const output = result.constant_result?.[0]
+    if (output === undefined) throw new Error('Contract read returned no output.')
+    return `0x${output}`
   }
   async function checkTransfer(to: Address, data: Hex, from: Address, limit: number) {
-    const result = await constantCall(to, data, from)
-    if (result.output !== '0x' && BigInt(result.output) !== 1n) throw new Errors.VerificationFailedError({ reason: 'Token transfer simulation failed.' })
+    // Some TRC-20s return false on success. Check VM execution, balance and Energy.
+    const { energy_used: energy } = await simulateCall(to, data, from)
+    const transfer = decodeFunctionData({ abi: tokenAbi, data })
+    if (transfer.functionName !== 'transfer') throw new Error('Expected a token transfer.')
+    const balanceData = encodeFunctionData({ abi: tokenAbi, functionName: 'balanceOf', args: [from] })
+    const balance = await constantCall(to, balanceData, from)
+    if (BigInt(balance) < transfer.args[1]) throw new Errors.VerificationFailedError({ reason: 'Insufficient token balance.' })
     const price = (await tronWeb.trx.getChainParameters()).find(p => p.key === 'getEnergyFee')?.value
-    if (!Number.isSafeInteger(result.energy) || result.energy! < 0 || !Number.isSafeInteger(price) || price! <= 0) throw new Errors.InternalPaymentError()
-    if (BigInt(limit) < BigInt(result.energy!) * BigInt(price!)) throw new Errors.VerificationFailedError({ reason: 'Transaction fee_limit does not cover simulated Energy.' })
+    if (!Number.isSafeInteger(energy) || energy! < 0 || !Number.isSafeInteger(price) || price! <= 0) throw new Errors.InternalPaymentError()
+    if (BigInt(limit) < BigInt(energy!) * BigInt(price!)) throw new Errors.VerificationFailedError({ reason: 'Transaction fee_limit does not cover simulated Energy.' })
   }
   async function checkFunctions(address: Address, signatures: readonly string[]) {
     const contract = await tronWeb.trx.getContract(P.toBase58Address(address))
@@ -133,8 +148,8 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
       const signature = await tronWeb.trx.signTypedData(data.domain, types, data.message)
       return P.SignatureSchema.parse(signature.startsWith('0x') ? signature : `0x${signature}`)
     },
-    async call(to, data, from) { return (await constantCall(to, data, from)).output },
-    async confirmedCall(to, data) { return (await constantCall(to, data, owner, true)).output },
+    call: constantCall,
+    confirmedCall: (to, data) => constantCall(to, data, owner, true),
     checkTransfer,
     async send(to, data, from = owner, onPrepared) {
       let signed

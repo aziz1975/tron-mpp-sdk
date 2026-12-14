@@ -53,6 +53,7 @@ const WireRequestSchema = z.pipe(RequestSchema, z.transform(r => ({
   },
 })))
 export function wirePayload(payload: Payload) {
+  if (payload.type === 'hash') return { ...payload, hash: payload.hash.slice(2) }
   if (payload.type === 'authorization') return { ...payload, from: P.toBase58Address(payload.from), to: P.toBase58Address(payload.to) }
   if (payload.type === 'permit2') return { ...payload,
     permit: { ...payload.permit, permitted: payload.permit.permitted.map(p => ({ ...p, token: P.toBase58Address(p.token) })) },

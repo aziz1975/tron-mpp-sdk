@@ -37,13 +37,18 @@ const JournalSchema = z.object({
 })
 type Journal = z.infer<typeof JournalSchema>
 export type ChargeMethod = Method.Server<typeof C.method, Defaults> & {
+  /** Await before opening the HTTP listener to verify the configured endpoint and currency. */
+  readonly ready: Promise<void>
   /** Confirm a saved submission without broadcasting. Does not run a protected handler. */
   reconcile: (challengeId: string) => Promise<Receipt.Receipt>
 }
 function readJournal(value: unknown): Journal {
   const result = JournalSchema.safeParse(value)
   if (!result.success) throw new Errors.InternalPaymentError({ cause: result.error })
-  return result.data
+  const journal = result.data
+  // Older charge journals stored the internal, prefixed transaction ID in the receipt.
+  if (journal.receipt && journal.hash) journal.receipt.reference = journal.hash.slice(2)
+  return journal
 }
 class RelayRateLimitError extends Errors.PaymentError {
   constructor() { super('Relayer attempt limit reached.') }
@@ -56,6 +61,7 @@ const rejected = (reason: string) => new Errors.VerificationFailedError({ reason
 export function charge(parameters: ChargeParameters): ChargeMethod {
   const adapter = parameters.adapter
   if (adapter.chainId !== parameters.chainId) throw new Error('Adapter chainId mismatch.')
+  if (!Object.values(P.chains).some(id => id === parameters.chainId)) throw new Error(`Unsupported TRON chainId: ${parameters.chainId}.`)
   const credentialTypes = [...(parameters.credentialTypes ?? (parameters.authorizeHash ? ['transaction', 'hash'] as const : ['transaction'] as const))]
   credentialTypes.sort((a, b) => Number(b === 'permit2') - Number(a === 'permit2'))
   if (!credentialTypes.length || credentialTypes.some(t => !C.CredentialTypeSchema.safeParse(t).success)) throw new Error('Invalid charge credential types.')
@@ -176,7 +182,7 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
       return { op: 'noop', result: owner.challengeId === journal.challenge.id && owner.binding === journal.binding }
     })
     if (!claimed) throw rejected('Transaction has already been consumed.')
-    const receipt = Receipt.from({ method: 'tron', status: 'success', reference: hash,
+    const receipt = Receipt.from({ method: 'tron', status: 'success', reference: hash.slice(2),
       timestamp: result.timestamp ?? new Date().toISOString(), challengeId: journal.challenge.id,
       chainId: adapter.chainId, ...(journal.challenge.request.externalId !== undefined ? { externalId: journal.challenge.request.externalId } : {}) })
     const settled = await store.update(key, value => {
@@ -188,11 +194,9 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
     if (!settled) throw rejected('Challenge already used or settlement completed concurrently.')
     return receipt
   }
-  let ready: Promise<void> | undefined
-  const checkConfiguration = () => ready ??= Promise.resolve().then(() => adapter.checkConfiguration?.(defaults.currency, credentialTypes.includes('authorization'))).catch(error => {
-    ready = undefined
-    throw new Errors.InternalPaymentError({ cause: error })
-  })
+  const ready = Promise.resolve().then(() => adapter.checkConfiguration?.(defaults.currency, credentialTypes.includes('authorization')))
+  // The HTTP transport also needs the outcome when a caller starts serving before ready resolves.
+  const configured = ready.then(() => true, () => false)
   type Context = Method.VerifyContext<typeof C.method>
   type Settle = () => Promise<Receipt.Receipt>
   async function preflight({ credential, envelope }: Context, terminal = false): Promise<Settle> {
@@ -209,7 +213,7 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
       if (!credentialTypes.includes(payload.type)) throw new Error('Unconfigured credential type.')
       if (payload.type === 'permit2' && (!parameters.permit2 || !request.methodDetails.permit2Address || !request.methodDetails.spender ||
           !P.isSameAddress(request.methodDetails.permit2Address, P.permit2Address(adapter.chainId, parameters.permit2.address)) || !P.isSameAddress(request.methodDetails.spender, parameters.permit2.spender))) throw new Error('Untrusted Permit2 contract or spender.')
-      await checkConfiguration()
+      await paymentBoundary(() => ready)
       const saved = await paymentBoundary(() => store.get(key))
       const previous = saved === null ? undefined : readJournal(saved)
       // Hash credentials need an independently authenticated payer from the application.
@@ -332,10 +336,10 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
       if (terms.methodDetails.credentialTypes.some(t => !credentialTypes.includes(t))) throw new Error('Unconfigured charge credential type.')
       if (terms.methodDetails.credentialTypes.includes('permit2') && (!P.isSameAddress(terms.methodDetails.spender!, defaults.methodDetails.spender!) ||
           !P.isSameAddress(terms.methodDetails.permit2Address!, defaults.methodDetails.permit2Address!))) throw new Error('Charge route Permit2 configuration mismatch.')
-      await checkConfiguration()
+      await paymentBoundary(() => ready)
       return request
     },
-    transport: challengeTransport(store, parameters.maxIssuedChallengesPerBucket, credentialTypes.some(t => t === 'authorization' || t === 'permit2') ? adapter.canPayFees : undefined),
+    transport: challengeTransport(store, parameters.maxIssuedChallengesPerBucket, serverPaid ? adapter.canPayFees : undefined, configured),
     stableBinding: request => ({ amount: request.amount, currency: request.currency, recipient: request.recipient,
       externalId: request.externalId ?? '', methodDetails: request.methodDetails }),
     async validate(context) {
@@ -351,8 +355,10 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
     },
   })
   return Object.assign(method, {
+    ready,
     async reconcile(challengeId: string): Promise<Receipt.Receipt> {
       try {
+        await ready
         const key = journalKey(challengeId)
         const value = await store.get(key)
         if (value === null) throw new Errors.InvalidChallengeError({ id: challengeId, reason: 'No saved charge' })
