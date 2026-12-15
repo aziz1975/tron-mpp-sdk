@@ -75,7 +75,9 @@ export function createChargeAdapter(transport: TronTransport, options: Confirmat
       const call = callFor(challenge, payload, payer)
       if (!transport.payer) throw new Error('Relayer account required.')
       if (payload.type === 'permit2' && !P.isSameAddress(transport.payer, challenge.request.methodDetails.spender!)) throw new Error('Permit spender must match submitting account.')
-      await transport.call(call.to, call.data, P.normalizeAddress(transport.payer))
+      const relayer = P.normalizeAddress(transport.payer)
+      if (transport.simulateCall) await transport.simulateCall(call.to, call.data, relayer)
+      else await transport.call(call.to, call.data, relayer)
     },
     async submit(challenge, payload, payer) {
       if (payload.type === 'transaction') {

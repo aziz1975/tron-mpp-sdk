@@ -445,6 +445,12 @@ describe('TRON settlement adapters', () => {
     await expect(createChargeAdapter(t).simulate(challenge(), await permit(), account.address)).rejects.toThrow(/spender/)
     expect(t.call).not.toHaveBeenCalled()
   })
+  it('uses call for relayed simulations on custom transports without simulateCall', async () => {
+    const t = transport()
+    t.payer = P.toBase58Address(recipient)
+    await createChargeAdapter(t).simulate(challenge(), await permit(), account.address)
+    expect(t.call).toHaveBeenCalledWith(permit2, expect.any(String), recipient)
+  })
   it('verifies the exact escrow/channel event instead of accepting an unrelated successful tx', async () => {
     const t = transport()
     await expect(createSessionAdapter(t, escrow).verifyTransaction(hash, 'open', salt)).rejects.toThrow(/expected escrow/)

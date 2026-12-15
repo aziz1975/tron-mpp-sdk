@@ -21,6 +21,8 @@ export type TronTransport = {
   signTypedData?: P.TypedSigner
   /** Preserve definite VM reverts as ContractCallRevertedError with revert bytes; RPC failures remain distinct. */
   call: (to: Address, data: Hex, from?: Address) => Promise<Hex>
+  /** Check execution of a relayed charge without requiring contract return data. */
+  simulateCall?: (to: Address, data: Hex, from: Address) => Promise<void>
   /** The built-in transport awaits onPrepared after signing and before broadcasting. */
   send: (to: Address, data: Hex, from?: Address, onPrepared?: (hash: Hex) => Promise<void>) => Promise<Hex>
   /** Validate envelope consistency and ECDSA ownership before returning it. */
@@ -66,38 +68,44 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
     })
     if (!allowed) throw new Errors.VerificationFailedError({ reason: 'Signatures do not satisfy the current account permission.' })
   }
-  async function simulateCall(to: Address, data: Hex, from = owner, solidified = false) {
+  async function executeConstantCall(to: Address, data: Hex, from = owner, solidified = false) {
     // TronWeb's builder throws on result.message and discards constant_result,
     // including Solidity custom-error data. Preserve the raw node response.
     const node = solidified ? tronWeb.solidityNode : tronWeb.fullNode
     const result = await node.request<{
       result?: { result?: boolean; code?: string; message?: string };
-      energy_used?: number; constant_result?: string[]; transaction?: { ret?: { contractRet?: string }[] }
-     }>(solidified ? 'walletsolidity/triggerconstantcontract' : 'wallet/triggerconstantcontract', {
+      energy_used?: number; constant_result?: string[]
+      transaction?: { ret?: { ret?: string; contractRet?: string }[] }
+    }>(solidified ? 'walletsolidity/triggerconstantcontract' : 'wallet/triggerconstantcontract', {
       owner_address: `41${(from ?? P.zeroAddress).slice(2)}`, contract_address: `41${to.slice(2)}`,
       data: data.slice(2), call_value: 0,
     }, 'post')
     let message = result.result?.message ?? ''
     if (/^(?:[0-9a-fA-F]{2})+$/.test(message)) message = hexToString(`0x${message}`)
-    if (result.transaction?.ret?.some(r => r.contractRet === 'OUT_OF_ENERGY') || /out[ _]of[ _]energy/i.test(message)) {
+    const executions = result.transaction?.ret ?? []
+    if (executions.some(r => r.contractRet === 'OUT_OF_ENERGY') || /out[ _]of[ _]energy|OutOfEnergyException|not enough energy/i.test(message)) {
       throw new Errors.VerificationFailedError({ reason: 'Contract simulation ran out of Energy.' })
     }
-    if (result.result?.code === 'CONTRACT_EXE_ERROR' || /\brevert(?:ed)?\b/i.test(message) || result.transaction?.ret?.some(r => r.contractRet === 'REVERT')) {
+    if (result.result?.code === 'CONTRACT_EXE_ERROR' || /\brevert(?:ed)?\b/i.test(message) || executions.some(r => r.contractRet === 'REVERT')) {
       const output = result.constant_result?.[0] ?? ''
       throw new ContractCallRevertedError(/^(?:[0-9a-fA-F]{2})*$/.test(output) ? `0x${output}` : '0x')
     }
-    if (!result.result?.result || result.transaction?.ret?.some(r => r.contractRet && r.contractRet !== 'SUCCESS')) throw new Error('Contract simulation/read failed.')
+    // A successful RPC response can still report failed VM execution.
+    if (executions.some(r => r.ret === 'FAILED')) {
+      throw new Errors.VerificationFailedError({ reason: 'Contract simulation failed.' })
+    }
+    if (!result.result?.result || executions.some(r => r.contractRet && r.contractRet !== 'SUCCESS')) throw new Error('Contract simulation/read failed.')
     return result
   }
   async function constantCall(to: Address, data: Hex, from = owner, solidified = false): Promise<Hex> {
-    const result = await simulateCall(to, data, from, solidified)
+    const result = await executeConstantCall(to, data, from, solidified)
     const output = result.constant_result?.[0]
     if (output === undefined) throw new Error('Contract read returned no output.')
     return `0x${output}`
   }
   async function checkTransfer(to: Address, data: Hex, from: Address, limit: number) {
     // Some TRC-20s return false on success. Check VM execution, balance and Energy.
-    const { energy_used: energy } = await simulateCall(to, data, from)
+    const { energy_used: energy } = await executeConstantCall(to, data, from)
     const transfer = decodeFunctionData({ abi: tokenAbi, data })
     if (transfer.functionName !== 'transfer') throw new Error('Expected a token transfer.')
     const balanceData = encodeFunctionData({ abi: tokenAbi, functionName: 'balanceOf', args: [from] })
@@ -149,6 +157,7 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
       return P.SignatureSchema.parse(signature.startsWith('0x') ? signature : `0x${signature}`)
     },
     call: constantCall,
+    async simulateCall(to, data, from) { await executeConstantCall(to, data, from) },
     confirmedCall: (to, data) => constantCall(to, data, owner, true),
     checkTransfer,
     async send(to, data, from = owner, onPrepared) {

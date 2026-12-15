@@ -1,6 +1,6 @@
 import { Challenge, Credential, Errors, Receipt, Store } from 'mppx'
 import { privateKeyToAccount } from 'viem/accounts'
-import { encodeFunctionData, parseAbi, type Hex, type TypedDataDefinition } from 'viem'
+import { encodeFunctionData, parseAbi, stringToHex, type Hex, type TypedDataDefinition } from 'viem'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as C from '../src/protocol/Charge.js'
 import * as P from '../src/protocol/Primitives.js'
@@ -441,6 +441,78 @@ describe('hash charge authorization', () => {
     expect(a.verify).not.toHaveBeenCalled()
     expect((await call(hash)).status).toBe(200)
     expect(a.verify).toHaveBeenCalledWith(hash, expect.objectContaining({ externalId: 'order-1' }), account.address)
+  })
+})
+
+describe('TronWeb charge simulations', () => {
+  function simulationTransport(response: object) {
+    const sign = vi.fn()
+    const request = vi.fn(async () => response)
+    const wallet = {
+      defaultAddress: { base58: P.toBase58Address(recipient) },
+      fullNode: { request },
+      transactionBuilder: {
+        triggerSmartContract: async () => ({ result: { result: true }, transaction: { raw_data: { fee_limit: 100 } } }),
+      },
+      trx: { sign },
+    } as unknown as TronWeb
+    return { transport: createTronWebTransport(wallet, { chainId }), request, sign }
+  }
+
+  async function relay(type: 'permit2' | 'authorization', response: object) {
+    const f = fixture(type)
+    const { transport } = simulationTransport(response)
+    f.a.simulate.mockImplementation(createChargeAdapter(transport).simulate)
+    const route = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', methods: [f.method] }).charge({ amount: '100' })
+    const url = 'https://api.test/paid'
+    const initial = await route(new Request(url))
+    if (initial.status !== 402) throw new Error('Expected challenge')
+    const method = client(f.a)
+    const challenge = Challenge.fromResponse(initial.challenge, { methods: [method] })
+    const authorization = await method.createCredential({ challenge })
+    const result = await route(new Request(url, { headers: { authorization } }))
+    return { result, submit: f.a.submit }
+  }
+
+  it.each([
+    ['failed VM execution', { result: { result: true }, transaction: { ret: [{ ret: 'FAILED' }] }, constant_result: [''] }],
+    ['Energy exception', { result: { code: 'OTHER_ERROR', message: 'class org.tron.core.vm.program.Program$OutOfEnergyException' } }],
+    ['hex-encoded Energy shortage', { result: { code: 'OTHER_ERROR', message: stringToHex('Not enough energy for operation').slice(2) } }],
+  ] as const)('returns 402 without broadcasting on %s', async (_label, response) => {
+    const { result, submit } = await relay('permit2', response)
+    expect(submit).not.toHaveBeenCalled()
+    if (result.status !== 402) throw new Error('Expected rejection')
+    expect(result.challenge.status).toBe(402)
+    expect(result.challenge.headers.has('Payment-Receipt')).toBe(false)
+    expect(await result.challenge.json()).toMatchObject({ type: 'https://paymentauth.org/problems/verification-failed', status: 402 })
+  })
+
+  it.each([
+    ['permit2', {}],
+    ['authorization', { constant_result: [] }],
+  ] as const)('allows a successful %s simulation without output', async (type, output) => {
+    const { result, submit } = await relay(type, { result: { result: true }, ...output })
+    expect(result.status).toBe(200)
+    expect(submit).toHaveBeenCalledTimes(1)
+  })
+
+  it('still requires output for token balance reads', async () => {
+    const { transport } = simulationTransport({ result: { result: true } })
+    await expect(createChargeAdapter(transport).tokenState(token, account.address)).rejects.toThrow(/no output/)
+  })
+
+  it('keeps unrelated node errors distinct from failed transfer execution', async () => {
+    const { result, submit } = await relay('authorization', { result: { code: 'OTHER_ERROR', message: 'Node unavailable' } })
+    expect(submit).not.toHaveBeenCalled()
+    if (result.status !== 402) throw new Error('Expected an error response')
+    expect(result.challenge.status).toBe(500)
+  })
+
+  it('rejects a failed transfer before checking the balance or signing', async () => {
+    const { transport, request, sign } = simulationTransport({ result: { result: true }, transaction: { ret: [{ ret: 'FAILED' }] } })
+    await expect(createChargeAdapter(transport).createTransaction!(challenge().request, false)).rejects.toBeInstanceOf(Errors.VerificationFailedError)
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(sign).not.toHaveBeenCalled()
   })
 })
 
