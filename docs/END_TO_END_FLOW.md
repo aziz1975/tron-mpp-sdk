@@ -12,7 +12,8 @@ See [protocol integration](PROTOCOL.md) for configuration examples.
    supported credential types and an atomic replay store.
 2. A request without payment receives HTTP 402 and a `WWW-Authenticate: Payment`
    challenge. Mppx authenticates it with the server secret. The HTTP transport
-   persists the exact issued challenge before returning it.
+   persists the bound parameters before returning it. The top-level description
+   is for display only.
 3. The client validates expiry, chain, currency, amount cap, the primary and split
    recipients against a local allowlist, credential preference, and any locally
    trusted Permit2 contract/spender before signing or broadcasting.
@@ -28,8 +29,10 @@ See [protocol integration](PROTOCOL.md) for configuration examples.
    - `hash`: with explicit opt-in, broadcasts the token transfer and returns its
      confirmed hash. The server uses the application's order authorization and
      verifies the receipt against the expected payer.
-5. The client retries with `Authorization: Payment ...`. Mppx verifies the
-   challenge HMAC and route binding; the SDK checks the stored auth-params.
+5. The client retries with one credential in `Authorization` or, when the
+   challenge selects it, `Payment-Authorization`. The application checks that
+   the resource still exists before calling the paid route. Mppx verifies the
+   challenge HMAC and route binding. The SDK checks the stored auth-params.
 6. The server validates the credential and simulates server-submitted calls. It
    reserves outgoing payments before submission, waits for a successful mined
    receipt and sufficient confirmations, then verifies the required token events.

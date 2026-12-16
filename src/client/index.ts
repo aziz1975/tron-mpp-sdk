@@ -1,7 +1,7 @@
 import { charge } from './Charge.js'
 import { session } from './Session.js'
 
-export { Mppx } from 'mppx/client'
+export { Mppx } from './Mppx.js'
 export { signVoucher, authorizeSessionRequest } from './Session.js'
 export type { ChargeParameters } from './Charge.js'
 export type { SessionParameters } from './Session.js'

@@ -10,7 +10,7 @@ import { charge as clientCharge } from '../src/client/Charge.js'
 import { session as clientSession, authorizeSessionRequest } from '../src/client/Session.js'
 import { session as serverSession } from '../src/server/Session.js'
 import { charge as serverCharge } from '../src/server/Charge.js'
-import { assertIssuedChallenge, challengeTransport } from '../src/server/Challenges.js'
+import { assertIssuedChallenge, challengeTransport, checkIssuedChallenge } from '../src/server/Challenges.js'
 import { Mppx } from '../src/server/index.js'
 import { createChargeAdapter } from '../src/tronweb/Charge.js'
 import type { TronTransport } from '../src/tronweb/Transport.js'
@@ -162,6 +162,21 @@ function collidingChallenges(count: number): Challenge.Challenge[] {
 }
 const input = new Request('https://api.test/charge')
 describe('bounded issued challenge storage', () => {
+  it.each(['legacy', 'bucket'])('ignores display text in existing %s records while preserving bound fields', async format => {
+    const store = Store.memory()
+    const challenge = { ...chargeChallenge(), description: 'Original, with "quotes"', header: 'Payment-Authorization' }
+    const serialized = Challenge.serialize(challenge)
+    if (format === 'legacy') await store.put(`tron:issued:${challenge.id}`, serialized)
+    else {
+      const digest = keccak256(toBytes(challenge.id))
+      const entry = { serialized, expires: Date.parse(challenge.expires!) }
+      await store.put(bucketKey(challenge.id), { version: 2, entries: { [digest]: entry } })
+    }
+    const translated = { ...challenge, description: 'Translated' }
+    await expect(checkIssuedChallenge(store, translated)).resolves.toBeUndefined()
+    await expect(checkIssuedChallenge(store, { ...translated, header: undefined })).rejects.toThrow()
+    await expect(assertIssuedChallenge(store, translated)).resolves.toBeUndefined()
+  })
   it('rejects excess challenges without evicting valid ones or advertising untracked payments', async () => {
     const store = Store.memory(), http = challengeTransport(store, 2), challenges = collidingChallenges(3)
     const results = await Promise.all(challenges.map(challenge => http.respondChallenge({ challenge, input })))

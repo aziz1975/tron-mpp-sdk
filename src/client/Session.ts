@@ -2,6 +2,7 @@ import { planSessionPayment } from './SessionPlan.js'
 import { Credential, Method, PaymentRequest, Receipt, Store, z } from 'mppx'
 import { keccak256, toBytes, type Hex } from 'viem'
 import { TransactionNotSubmittedError, TransactionOutcomeUnknownError, TransactionRevertedError } from '../protocol/Errors.js'
+import { credentialHeader } from '../protocol/Http.js'
 import * as S from '../protocol/Session.js'
 import * as P from '../protocol/Primitives.js'
 
@@ -43,8 +44,9 @@ export function session(parameters: SessionParameters) {
   const recipients = parameters.recipients.map(P.normalizeAddress)
   if (!recipients.length) throw new Error('Configure at least one trusted session recipient.')
   P.Uint128Schema.parse(parameters.maxCumulativeAmount)
-  type Challenge = S.Challenge & { method: 'tron'; intent: 'session' }
+  type Challenge = S.Challenge & { method: 'tron'; intent: 'session'; header?: string | undefined }
   async function createCredential(challenge: Challenge, voucherOnly = false): Promise<string> {
+    credentialHeader(challenge.header)
     const request = S.RequestSchema.parse(challenge.request)
     if (!recipients.some(recipient => P.isSameAddress(recipient, request.recipient))) throw new Error('Session recipient is not allowed.')
     if (!parameters.chainIds.includes(request.methodDetails.chainId) ||
@@ -172,8 +174,9 @@ export function session(parameters: SessionParameters) {
   return Object.assign(method, {
     recordReceipt,
     async updateVoucher(url: string | URL, challenge: Challenge, fetchControl = globalThis.fetch) {
+      const header = credentialHeader(challenge.header)
       const authorization = await createCredential(challenge, true)
-      const response = await fetchControl(url, { method: 'HEAD', redirect: 'error', headers: { Authorization: authorization } })
+      const response = await fetchControl(url, { method: 'HEAD', redirect: 'error', headers: { [header]: authorization } })
       return recordReceipt(response, challenge)
     },
     async close(id: Hex, amount: string) {

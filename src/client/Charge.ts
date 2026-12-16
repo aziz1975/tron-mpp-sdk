@@ -1,4 +1,5 @@
-import { Challenge, Credential, Method, Store } from 'mppx'
+import { Credential, Method, Store } from 'mppx'
+import { credentialHeader, matchesBinding, serializeBinding } from '../protocol/Http.js'
 import { keccak256, toBytes, type Hex } from 'viem'
 import * as C from '../protocol/Charge.js'
 import * as P from '../protocol/Primitives.js'
@@ -32,6 +33,7 @@ export function charge(parameters: ChargeParameters) {
   if (!recipients.length) throw new Error('Configure at least one trusted payment recipient.')
   return Method.toClient(C.method, {
     async createCredential({ challenge }) {
+      credentialHeader(challenge.header)
       C.assertChallengeActive(challenge)
       const request = C.RequestSchema.parse(challenge.request)
       const { adapter } = parameters
@@ -52,7 +54,7 @@ export function charge(parameters: ChargeParameters) {
       type Payment = { terms: string; hash?: Hex; credential?: string; challenge?: string }
       let existing = await payments.get(paymentKey) as Payment | null
       if (existing && existing.terms !== terms) throw new Error('Payment terms changed for the same operation.')
-      const wireChallenge = Challenge.serialize(challenge)
+      const binding = serializeBinding(challenge)
       const types = request.methodDetails.credentialTypes.filter(t => {
         if (t === 'hash' && !parameters.credentialTypes?.includes(t)) return false
         if (parameters.credentialTypes && !parameters.credentialTypes.includes(t)) return false
@@ -69,7 +71,7 @@ export function charge(parameters: ChargeParameters) {
         return credential
       }
       if (existing?.credential) {
-        if (existing.challenge === wireChallenge) return checkedCredential(existing.credential)
+        if (matchesBinding(existing.challenge, binding)) return checkedCredential(existing.credential)
         const prior = existing.credential
         if (!await parameters.confirmUnpaid?.(prior, c)) throw new TransactionOutcomeUnknownError()
         const cleared = await payments.update(paymentKey, raw => (raw as Payment | null)?.credential === prior
@@ -136,9 +138,9 @@ export function charge(parameters: ChargeParameters) {
         if (payload.type === 'hash') return credential
         // Publish exactly one signed credential for this operation, even across clients.
         return await payments.update(paymentKey, raw => {
-          if (raw === null) return { op: 'set', value: { terms, challenge: wireChallenge, credential }, result: credential }
+          if (raw === null) return { op: 'set', value: { terms, challenge: binding, credential }, result: credential }
           const saved = raw as Payment
-          if (saved.terms === terms && saved.challenge === wireChallenge && saved.credential) return { op: 'noop', result: checkedCredential(saved.credential) }
+          if (saved.terms === terms && matchesBinding(saved.challenge, binding) && saved.credential) return { op: 'noop', result: checkedCredential(saved.credential) }
           throw new TransactionOutcomeUnknownError(saved.hash)
         })
       } catch (error) {

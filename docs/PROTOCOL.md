@@ -67,12 +67,15 @@ const chargeMethod = tron.charge({
 await chargeMethod.ready
 const payment = Mppx.create({ secretKey: process.env.MPP_SECRET_KEY!, methods: [chargeMethod] })
 // All route amounts are token ATOMIC units.
-const paid = payment.charge({ amount: '1250000', externalId: 'invoice-42' })
+const terms = { amount: '1250000', externalId: 'invoice-42' }
+const paid = payment.charge(terms)
 
 export async function handler(request: Request) {
+  const content = await findContent(request.url)
+  if (!content) return new Response(null, { status: 404 })
   const result = await paid(request)
   if (result.status === 402) return result.challenge
-  return result.withReceipt(Response.json({ result: 'paid content' }))
+  return result.withReceipt(Response.json({ result: content }))
 }
 ```
 
@@ -81,6 +84,55 @@ Permit2 contract, spender and splits) in the route options. Splits are atomic-un
 strings, sum to less than the total amount, and require Permit2. The primary
 recipient receives the total minus the splits. Remote decimals are display hints;
 client spending policy uses atomic units.
+
+### Resources that may no longer exist
+
+Your app supplies `findContent`. Check availability on the initial request and
+again on the payment retry. Return 404 or 410 directly for a missing resource,
+without a Payment challenge or receipt. Calling `paid(request)` can settle the
+charge before it returns. Keep the content or a reservation available through
+delivery if it can disappear during settlement.
+
+If the lookup needs a verified credential, use the following preflight on a
+credential-bearing request before calling `paid(request)`. Reuse the route's
+trusted terms, including any configured scope or metadata in the corresponding
+validation options. The captured request supplies the HTTP context and realm.
+
+```ts
+const credential = payment.transport.getCredential(request)
+if (credential) {
+  const capturedRequest = await payment.transport.captureRequest!(request)
+  const validated = await payment.validateCredential(credential, {
+    capturedRequest,
+    request: terms,
+  })
+  if (!await orderExists(validated.request.externalId)) {
+    return new Response(null, { status: 410 })
+  }
+}
+```
+
+This snippet assumes a valid credential. Handle parsing and validation errors
+before delivery. Only proceed to settlement after the lookup succeeds. For
+requests without credentials, let the paid route issue its challenge.
+`validateCredential()` does not broadcast or consume replay state. The paid
+route validates again and settles. A hash payment was already broadcast by the
+client. Returning early leaves the transaction ID unconsumed so it can be
+presented again for matching, authorized terms. The app handles other recovery.
+
+### HTTP authentication and receipts
+
+Import `Mppx` from the SDK's client and server entry points. When your application
+uses `Authorization`, authenticate the caller first and configure the server with
+`requiresAuth: true`. The challenge then selects `Payment-Authorization`. Without
+that parameter, send the payment in `Authorization`. The client skips unsupported
+fields. The server rejects multiple Payment credentials with HTTP 400.
+
+For Fetch handlers, wrap successful content with `result.withReceipt(response)`.
+If policy denies delivery after settlement, return 403 directly without a Payment
+challenge or receipt. The SDK's `Mppx.toNodeListener` defers the receipt until
+Node writes the response headers and omits it on errors. Denying delivery after
+settlement does not reverse a payment.
 
 ## Charge client
 
@@ -172,6 +224,10 @@ const payment = Mppx.create({
 })
 const paidSession = payment.session({ amount: '100', unitType: 'request' })
 ```
+
+For a resource that can disappear, [check availability](#resources-that-may-no-longer-exist)
+before calling `paidSession(request)`. Keep management operations available
+when you remove content.
 
 By default a successful open/voucher service request atomically consumes one service
 unit before the handler runs. A `HEAD` voucher update is an idempotent management
@@ -310,8 +366,9 @@ accounting before submission. HTTP request proofs are also verified before
 funding. Known uncertain funding hashes retain their existing reconciliation
 behavior, without rebroadcasting an authorization.
 
-The HTTP transport persists complete issued challenges and compares the
-echoed auth-params before verification, in addition to Mppx's HMAC and route checks.
+The HTTP transport persists the bound challenge parameters and compares them
+before verification, in addition to Mppx's HMAC and route checks. Only the
+top-level display `description` is excluded. The entire payment request stays bound.
 Challenges must have a finite future expiry; Mppx defaults to five minutes.
 The registry uses 256 persistent buckets (`tron:issued:v2:<bucket>`), selected by
 the hash of the challenge ID. Each bucket holds at most

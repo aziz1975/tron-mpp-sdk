@@ -163,13 +163,17 @@ const payment = Mppx.create({
 const paid = payment.charge({ amount: '1000000', externalId: 'invoice-42' })
 
 export async function handler(request: Request) {
+  const article = await findArticle(request.url)
+  if (!article) return new Response(null, { status: 404 })
   const result = await paid(request)
   if (result.status === 402) return result.challenge
-  return result.withReceipt(Response.json({ article: 'Paid content' }))
+  return result.withReceipt(Response.json({ article }))
 }
 ```
 
-The SDK verifies the 1-USDT payment, assuming a six-decimal token. Your app supplies the article and connects `handler` to its HTTP framework. `externalId` is an app-chosen reference such as an invoice ID.
+The SDK verifies the 1-USDT payment, assuming a six-decimal token. Your app supplies `findArticle` and connects `handler` to its HTTP framework. `externalId` is an app-chosen reference such as an invoice ID.
+
+Check availability on every request, including the payment retry. Calling `paid(request)` can settle the charge. If the article is missing, return 404 or 410 first, without a payment challenge or receipt. If the lookup needs a verified order ID, use [`validateCredential()` before settlement](docs/PROTOCOL.md#resources-that-may-no-longer-exist).
 
 ### Charge client example
 
@@ -410,11 +414,15 @@ const paid = payment.session({
 })
 
 export async function handler(request: Request) {
+  const message = await findMessage(request.url)
+  if (!message) return new Response(null, { status: 410 })
   const result = await paid(request)
   if (result.status === 402) return result.challenge
-  return result.withReceipt(Response.json({ message: 'Paid message' }))
+  return result.withReceipt(Response.json({ message }))
 }
 ```
+
+This example serves messages. Your app supplies `findMessage` and checks availability before `paid(request)` can debit a service unit. Return 404 or 410 directly for missing content. Keep channel management available independently of content availability.
 
 Mppx handles management responses such as `HEAD` voucher updates, top-ups, and close without running the paid-content handler. Your framework must forward its response and receipt. See the [integration guide](docs/PROTOCOL.md) for the full HTTP behavior.
 
@@ -527,7 +535,7 @@ The local test app uses JSON journals in `.data/session`. Those filenames and it
 
 ## Challenge lifetime and storage limits
 
-Issued HTTP challenges need a finite future expiry. Mppx defaults to five minutes. The SDK saves the exact issued challenge so altered terms cannot be accepted later.
+Issued HTTP challenges need a finite future expiry. Mppx defaults to five minutes. The SDK saves the bound challenge fields so altered terms cannot be accepted later. The top-level `description` is for display only.
 
 The challenge store uses 256 bounded groups, each holding at most `maxIssuedChallengesPerBucket` live challenges (default 64). Expired entries are removed when a group is accessed. A full group returns HTTP 503 without issuing another challenge; existing challenges remain valid. See the [protocol guide](docs/PROTOCOL.md) before upgrading a store using an older challenge format.
 

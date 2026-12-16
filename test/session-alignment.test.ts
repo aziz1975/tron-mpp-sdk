@@ -386,15 +386,42 @@ describe('session client policy before wallet execution', () => {
     expect(Credential.deserialize(header)).toMatchObject({ source: P.formatSource(other.address, chainId), payload: { action: 'topUp', type: 'permit2' } })
     expect(t.signTypedData).toHaveBeenCalledTimes(2); expect(t.send).not.toHaveBeenCalled()
   })
-  it('runs the automatic HTTP session flow with an unsigned plan and a real wallet signature', async () => {
+  it('rejects unknown credential fields before session signing or funding', async () => {
+    const f = fixture(), t = transport(), wallet = createSessionWallet(t, escrow)
+    const method = client(f, wallet, { action: 'open', type: 'hash', deposit: '200', cumulativeAmount: '100' })
+    const challenge = { ...f.challenge(), header: 'X-Payment' }
+    await expect(method.createCredential({ challenge })).rejects.toThrow(/header/)
+    await expect(method.updateVoucher('https://api.test/session', challenge, vi.fn())).rejects.toThrow(/header/)
+    expect(t.signTypedData).not.toHaveBeenCalled()
+    expect(t.send).not.toHaveBeenCalled()
+  })
+  it('sends voucher control requests in the selected field', async () => {
+    const f = fixture(), t = transport(), wallet = createSessionWallet(t, escrow)
+    f.request.methodDetails.channelId = id
+    wallet.adapter.channel = async () => ({ ...f.chain })
+    const method = client(f, wallet, { action: 'voucher', channelId: id, cumulativeAmount: '100' })
+    const challenge = { ...f.challenge(), header: 'Payment-Authorization' }
+    const control: typeof fetch = async (input, init) => {
+      const request = new Request(input, init)
+      expect(request.method).toBe('HEAD')
+      expect(request.headers.has('Authorization')).toBe(false)
+      expect(request.headers.get('Payment-Authorization')).toMatch(/^Payment /)
+      return new Response(null, { status: 403 })
+    }
+    await expect(method.updateVoucher('https://api.test/session', challenge, control)).rejects.toThrow(/not accepted/)
+  })
+  it.each([false, true])('runs the automatic HTTP session flow with requiresAuth=%s and a real wallet signature', async requiresAuth => {
     const f = fixture(), t = transport(), wallet = createSessionWallet(t, escrow)
     wallet.adapter.verifyTransaction = vi.fn(async () => {})
-    const server = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', methods: [serverSession(f.parameters)] })
-    const route = server.session({ amount: '1', methodDetails: f.request.methodDetails })
+    const server = Mppx.create({ secretKey: '0123456789abcdef0123456789abcdef', requiresAuth, methods: [serverSession(f.parameters)] })
+    const route = server.session({ amount: '1', methodDetails: f.request.methodDetails, description: 'Paid message' })
     const method = client(f, wallet, { action: 'open', type: 'hash', deposit: '200', cumulativeAmount: '100' })
     const http = ClientMppx.create({ polyfill: false, methods: [method], fetch: async (input, init) => {
       const result = await route(new Request(input, init))
-      return result.status === 402 ? result.challenge : result.withReceipt(Response.json({ paid: true }))
+      if (result.status === 200) return result.withReceipt(Response.json({ paid: true }))
+      const headers = result.challenge.headers
+      headers.set('WWW-Authenticate', headers.get('WWW-Authenticate')!.replace('Paid message', 'Localized message'))
+      return result.challenge
     } })
     const response = await http.fetch('https://api.test/session')
     expect(response.status).toBe(200)
