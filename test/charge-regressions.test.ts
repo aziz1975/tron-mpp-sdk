@@ -1,5 +1,6 @@
 import { Challenge, Credential, Errors, Receipt, Store } from 'mppx'
 import { IncomingMessage, ServerResponse } from 'node:http'
+import { inspect } from 'node:util'
 import { Socket } from 'node:net'
 import { privateKeyToAccount } from 'viem/accounts'
 import { encodeFunctionData, parseAbi, stringToHex, type Hex, type TypedDataDefinition } from 'viem'
@@ -167,6 +168,19 @@ describe('charge client payment policy', () => {
     expect(a.signTypedData).not.toHaveBeenCalled()
     expect(a.createTransaction).not.toHaveBeenCalled()
   })
+  it('rejects duplicate request expiry before signing but permits unrelated extensions', async () => {
+    const a = adapter(), c = echo(challenge())
+    const wallet = client(a)
+    for (const expires of [c.expires, new Date(0).toISOString(), null]) {
+      const request = { ...c.request, expires }
+      await expect(wallet.createCredential({ challenge: { ...c, request } })).rejects.toThrow(/expires/)
+    }
+    expect(a.createTransaction).not.toHaveBeenCalled()
+    const request = { ...c.request, extension: 'ok' }
+    await wallet.createCredential({ challenge: { ...c, request } })
+    expect(a.createTransaction).toHaveBeenCalledTimes(1)
+  })
+
   it('rejects malformed expiry and expiry reached during preflight', async () => {
     const a = adapter(), c = challenge('permit2')
     c.expires = 'invalid'
@@ -541,6 +555,32 @@ describe('signed transaction submission outcomes', () => {
     status = 'OUT_OF_ENERGY'
     await expect(check()).rejects.toThrow(/ran out of Energy/)
   })
+  it('discards node credentials in read, construction and submission failures', async () => {
+    const secret = 'dummy-node-credential'
+    const failure = Object.assign(new Error(secret), { status: 500, config: { headers: { 'TRON-PRO-API-KEY': secret } } })
+    const fail = async () => { throw failure }
+    const wallet = {
+      defaultAddress: { base58: P.toBase58Address(account.address) },
+      trx: { getBlockByNumber: fail, sign: async () => ({ txID: hash.slice(2) }), sendRawTransaction: fail },
+      transactionBuilder: { triggerSmartContract: vi.fn(fail) },
+      fullNode: { request: fail },
+    }
+    const transport = createTronWebTransport(wallet as unknown as TronWeb, { chainId })
+    const sanitized = async (call: Promise<unknown>) => {
+      const error = await call.catch(error => error)
+      expect(error).toBeInstanceOf(Error)
+      expect(inspect(error, { depth: Infinity })).not.toContain(secret)
+      expect(JSON.stringify(error)).not.toContain(secret)
+      return error
+    }
+    expect(await sanitized(transport.checkNetwork!())).toMatchObject({ message: expect.stringContaining('HTTP 500') })
+    await sanitized(transport.call(token, '0x00'))
+    await sanitized(transport.signTransaction(token, '0x00'))
+    expect(await sanitized(transport.send(token, '0x00'))).toBeInstanceOf(TransactionNotSubmittedError)
+    Object.assign(wallet.transactionBuilder, { triggerSmartContract: async () => ({ result: { result: true }, transaction: {} }) })
+    expect(await sanitized(transport.send(token, '0x00'))).toMatchObject({ hash, status: 503 })
+  })
+
   it.each(['timeout', 'duplicate', 'rejected'] as const)('classifies a %s broadcast and retains its known hash when uncertain', async outcome => {
     const sendRawTransaction = outcome === 'timeout'
       ? vi.fn(async () => { throw new Error('RPC timeout') })
@@ -584,6 +624,140 @@ describe('HTTP payment credentials and delivery', () => {
     return { ...f, payment, paid, terms, wallet, issue, submit }
   }
 
+  async function checkProblem(result: Awaited<ReturnType<ReturnType<typeof setup>['paid']>>, type: string) {
+    if (result.status !== 402) throw new Error('Expected rejection')
+    expect(result.challenge.status).toBe(402)
+    expect(result.challenge.headers.has('Payment-Receipt')).toBe(false)
+    expect(await result.challenge.json()).toMatchObject({ status: 402, type: 'https://paymentauth.org/problems/' + type })
+    return Challenge.fromResponse(result.challenge)
+  }
+
+  it.each([true, false])('enforces unpadded base64url with requiresAuth=%s', async requiresAuth => {
+    const f = setup(requiresAuth)
+    const { credential, challenge } = await f.issue()
+    const field = requiresAuth ? 'Payment-Authorization' : 'Authorization'
+    const raw = Buffer.from(credential.slice(8), 'base64url').toString()
+    // Add a display-only description so standard Base64 includes a slash.
+    const parsed = JSON.parse(raw)
+    parsed.challenge.description = '??????'
+    const json = JSON.stringify(parsed)
+    const standard = Buffer.from(json).toString('base64').replace(/=+$/, '')
+    expect(standard).toContain('/')
+    const padded = Buffer.from(raw + (raw.length % 3 === 0 ? ' ' : '')).toString('base64').replaceAll('+', '-').replaceAll('/', '_')
+    expect(padded).toMatch(/=$/)
+    for (const value of [standard, padded, 'not!base64', 'e30']) {
+      const header = 'Payment ' + value
+      const fresh = await checkProblem(await f.submit({ [field]: header }), 'malformed-credential')
+      expect(fresh.id).not.toBe(challenge.id)
+      await expect(f.payment.verifyCredential(header)).rejects.toBeInstanceOf(Errors.MalformedCredentialError)
+      expect(() => f.payment.transport.getCredential(new Request(url, { headers: { [field]: header } }))).toThrow(Errors.MalformedCredentialError)
+    }
+    expect(f.a.submit).not.toHaveBeenCalled()
+    expect((await f.submit({ [field]: credential.replace('Payment ', 'Payment  ') })).status).toBe(200)
+  })
+
+  it('distinguishes malformed envelopes, invalid method fields and unadvertised types', async () => {
+    const f = setup()
+    const { challenge } = await f.issue()
+    for (const payload of [null, [], undefined, 'wrong', {}, { type: 'cheque' }, { type: 'hash', hash }]) {
+      const Authorization = Credential.serialize({ challenge, payload })
+      const type = payload && typeof payload === 'object' && !Array.isArray(payload) ? 'invalid-payload' : 'malformed-credential'
+      await checkProblem(await f.submit({ Authorization }), type)
+    }
+    expect(f.a.simulate).not.toHaveBeenCalled()
+    expect(f.a.submit).not.toHaveBeenCalled()
+  })
+
+  it('rejects a non-Permit2 split payment before transaction inspection', async () => {
+    const f = fixture('permit2')
+    const types = ['permit2', 'transaction'] as const
+    const method = serverCharge({ ...f.parameters, credentialTypes: types })
+    const route = Mppx.create({ methods: [method], secretKey: 'a'.repeat(32) }).charge({
+      amount: '100', methodDetails: { chainId, credentialTypes: [...types], permit2Address: permit2, spender: recipient, splits: [{ recipient, amount: '20' }] },
+    })
+    const initial = await route(new Request(url))
+    if (initial.status !== 402) throw new Error('Expected challenge')
+    const Authorization = Credential.serialize({ challenge: Challenge.fromResponse(initial.challenge), payload: transaction, source })
+    await checkProblem(await route(new Request(url, { headers: { Authorization } })), 'invalid-payload')
+    expect(f.a.simulate).not.toHaveBeenCalled()
+    expect(f.a.submit).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [99n, 'payment-insufficient'], [101n, 'verification-failed'],
+  ] as const)('classifies a signed transaction amount of %s', async (amount, problem) => {
+    const f = setup()
+    const { credential } = await f.issue()
+    const data = encodeFunctionData({ abi: parseAbi(['function transfer(address,uint256)']), functionName: 'transfer', args: [recipient, amount] })
+    const transport = { chainId, inspectTransaction: async () => ({ hash, from: account.address, to: token, data }) } as unknown as TronTransport
+    f.a.simulate.mockImplementation(createChargeAdapter(transport).simulate)
+    await checkProblem(await f.submit({ Authorization: credential }), problem)
+    expect(f.a.submit).not.toHaveBeenCalled()
+  })
+
+  it.each(['payment-insufficient', 'payment-expired'] as const)('reports %s for a signed Permit2 payment', async problem => {
+    const f = fixture('permit2')
+    const route = Mppx.create({ methods: [f.method], secretKey: 'a'.repeat(32) }).charge({ amount: '100' })
+    const initial = await route(new Request(url))
+    if (initial.status !== 402) throw new Error('Expected challenge')
+    const wallet = client(f.a)
+    const challenge = Challenge.fromResponse(initial.challenge, { methods: [wallet] })
+    const header = await wallet.createCredential({ challenge })
+    const payload = C.Permit2PayloadSchema.parse(Credential.deserialize(header).payload)
+    if (problem === 'payment-insufficient') payload.transferDetails[0]!.requestedAmount = '99'
+    else payload.permit.deadline = '1'
+    payload.signature = await f.a.signTypedData(C.permitTypedData({ ...challenge, request: C.RequestSchema.parse(challenge.request) }, payload))
+    const Authorization = Credential.serialize({ challenge, payload: C.wirePayload(payload), source })
+    await checkProblem(await route(new Request(url, { headers: { Authorization } })), problem)
+    expect(f.a.simulate).not.toHaveBeenCalled()
+    expect(f.a.submit).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('keeps live challenges through rotation and signs retries with only the current key (requiresAuth=%s)', async requiresAuth => {
+    const f = setup(requiresAuth)
+    const { credential, challenge } = await f.issue()
+    const previous = '0123456789abcdef0123456789abcdef', current = 'c'.repeat(32)
+    const method = serverCharge(f.parameters)
+    const rotated = Mppx.create({ methods: [method], requiresAuth, secretKey: [current, 'b'.repeat(32), previous] })
+    const headers = { [requiresAuth ? 'Payment-Authorization' : 'Authorization']: credential }
+    const request = new Request(url, { headers })
+    const capturedRequest = await rotated.transport.captureRequest!(request)
+    await rotated.validateCredential(credential, { capturedRequest, request: f.terms })
+    const paid = rotated.tron.charge(f.terms)
+    const initial = await paid(new Request(url))
+    if (initial.status !== 402) throw new Error('Expected challenge')
+    expect(Challenge.verify(Challenge.fromResponse(initial.challenge), { secretKey: current })).toBe(true)
+    const success = vi.fn()
+    rotated.onPaymentSuccess(success)
+    const accepted = await rotated.compose([method, f.terms])(request)
+    if (accepted.status !== 200) throw new Error('Expected settlement')
+    expect(Receipt.fromResponse(accepted.withReceipt(new Response()))).toMatchObject({ challengeId: challenge.id })
+    expect(success).toHaveBeenCalledTimes(1)
+    const issued = vi.fn()
+    rotated.onChallengeCreated(issued)
+    const retry = await checkProblem(await paid(request), 'verification-failed')
+    expect(issued).toHaveBeenCalledWith(expect.objectContaining({ challenge: expect.objectContaining({ id: retry.id }) }))
+    expect(Challenge.verify(retry, { secretKey: current })).toBe(true)
+    expect(Challenge.verify(retry, { secretKey: previous })).toBe(false)
+    const retired = Mppx.create({ methods: [method], requiresAuth, secretKey: current })
+    await checkProblem(await retired.charge(f.terms)(request), 'invalid-challenge')
+    expect(f.a.submit).toHaveBeenCalledTimes(1)
+  })
+
+  it('still enforces expiry and binding when accepting a previous secret', async () => {
+    vi.useFakeTimers()
+    const f = setup()
+    const { credential, challenge } = await f.issue()
+    const rotated = Mppx.create({ methods: [f.method], secretKey: ['a'.repeat(32), '0123456789abcdef0123456789abcdef'] })
+    const route = rotated.charge(f.terms)
+    const submit = (authorization: string) => route(new Request(url, { headers: { authorization } }))
+    const altered = { ...challenge, request: { ...challenge.request, amount: '99' } }
+    await checkProblem(await submit(Credential.serialize({ challenge: altered, payload: transaction, source })), 'invalid-challenge')
+    vi.setSystemTime(Date.parse(challenge.expires!) + 1)
+    await checkProblem(await submit(credential), 'payment-expired')
+    expect(f.a.submit).not.toHaveBeenCalled()
+  })
+
   it.each([true, false])('accepts only the selected field with requiresAuth=%s', async requiresAuth => {
     const f = setup(requiresAuth)
     const { challenge, credential } = await f.issue()
@@ -611,6 +785,68 @@ describe('HTTP payment credentials and delivery', () => {
     expect(f.a.submit).not.toHaveBeenCalled()
     expect((await f.submit({ Authorization: echo(changed) })).status).toBe(200)
     expect(f.a.submit).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['fetch', 'prepareRequest'] as const)('strips arbitrary authentication headers only across origins in %s', async operation => {
+    const f = setup()
+    const seen: Request[] = []
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init)
+      seen.push(request)
+      expect(request.redirect).toBe('manual')
+      if (seen.length === 1) return new Response(null, { status: 307, headers: { location: '/same' } })
+      if (seen.length === 2) return Response.redirect('https://other.test/resource', 307)
+      if (seen.length === 3) return Response.redirect(url, 307)
+      return new Response('ok')
+    }
+    const http = ClientMppx.create({ methods: [f.wallet], polyfill: false, fetch })
+    const headers = { authorization: 'Bearer app', cookie: 'id=value', 'x-api-key': 'secret', 'x-custom-auth': 'another', accept: 'text/plain' }
+    await http[operation](new Request(url, { method: 'POST', body: 'body', headers }))
+    expect(seen).toHaveLength(4)
+    for (const [index, request] of seen.entries()) {
+      expect(request.headers.get('accept')).toBe('text/plain')
+      for (const name of ['authorization', 'cookie', 'x-api-key', 'x-custom-auth']) expect(request.headers.has(name)).toBe(index < 2)
+      expect(await request.text()).toBe('body')
+    }
+  })
+
+  it('keeps stripped headers out of a prepared payment retry and preserves payment events', async () => {
+    const f = setup()
+    const destination = 'https://other.test/paid'
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init)
+      if (request.url === url) return Response.redirect(destination, 307)
+      expect(request.headers.has('x-access-token')).toBe(false)
+      const result = await f.paid(request)
+      return result.status === 402 ? result.challenge : result.withReceipt(new Response('paid'))
+    }
+    const http = ClientMppx.create({ methods: [f.wallet], polyfill: false, fetch })
+    const created = vi.fn()
+    http.onCredentialCreated(created)
+    const prepared = await http.prepareRequest(url, { headers: { 'x-access-token': 'secret', Authorization: 'Bearer app' } }, { requirePayment: true })
+    expect(prepared.request.headers.has('x-access-token')).toBe(false)
+    expect(prepared.redirects).toHaveLength(1)
+    expect((await prepared.payment.pay()).status).toBe(200)
+    expect(created).toHaveBeenCalledTimes(1)
+    expect(f.a.submit).toHaveBeenCalledTimes(1)
+  })
+
+  it('applies redirect protection to the global polyfill and restores the previous fetch', async () => {
+    const original = globalThis.fetch
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init)
+      if (request.url === url) return Response.redirect('https://other.test/paid', 303)
+      expect(request.method).toBe('GET')
+      expect(request.headers.has('x-api-key')).toBe(false)
+      expect(request.headers.has('content-type')).toBe(false)
+      return new Response('safe')
+    }
+    try {
+      ClientMppx.create({ methods: [setup().wallet], fetch })
+      const response = await globalThis.fetch(url, { method: 'POST', headers: { 'x-api-key': 'secret' }, body: 'text' })
+      expect(await response.text()).toBe('safe')
+    } finally { ClientMppx.restore() }
+    expect(globalThis.fetch).toBe(original)
   })
 
   it('keeps application auth on the automatic payment retry', async () => {
@@ -727,7 +963,7 @@ describe('charge HTTP error responses', () => {
     const makeRequest = (payload: unknown) => new Request('https://api.test/paid', { headers: { Authorization: Credential.serialize(Credential.from({ challenge: c, payload })) } })
     return { ...f, route, c, makeRequest }
   }
-  it('returns 402 malformed-credential with a fresh challenge and no receipt', async () => {
+  it('returns 402 invalid-payload with a fresh challenge and no receipt', async () => {
     const f = await httpFixture()
     const result = await f.route(f.makeRequest({ type: 'hash', hash: 'invalid' }))
     if (result.status !== 402) throw new Error('Expected rejection')
@@ -735,7 +971,7 @@ describe('charge HTTP error responses', () => {
     expect(result.challenge.headers.get('Content-Type')).toContain('application/problem+json')
     expect(result.challenge.headers.has('Payment-Receipt')).toBe(false)
     expect(Challenge.fromResponse(result.challenge).id).not.toBe(f.c.id)
-    expect(await result.challenge.json()).toMatchObject({ type: 'https://paymentauth.org/problems/malformed-credential', status: 402 })
+    expect(await result.challenge.json()).toMatchObject({ type: 'https://paymentauth.org/problems/invalid-payload', status: 402 })
     expect(f.a.submit).not.toHaveBeenCalled()
   })
   it('returns 402 verification-failed for a reverted hash payment without consuming its challenge', async () => {

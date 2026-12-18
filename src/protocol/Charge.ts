@@ -1,4 +1,4 @@
-import { Method, z } from 'mppx'
+import { Errors, Method, z } from 'mppx'
 import type { Address, Hex } from 'viem'
 import * as P from './Primitives.js'
 
@@ -70,14 +70,15 @@ export function transfers(request: Request): P.Transfer[] {
   return [{ to: request.recipient, amount: (BigInt(request.amount) - total).toString() }, ...splits.map(s => ({ to: s.recipient, amount: s.amount }))]
 }
 export function assertType(request: Request, type: CredentialType): void {
-  if (!request.methodDetails.credentialTypes.includes(type)) throw new Error('Credential type was not advertised.')
-  if (request.methodDetails.splits?.length && type !== 'permit2') throw new Error('Splits require Permit2.')
+  if (!request.methodDetails.credentialTypes.includes(type)) throw new Errors.InvalidPayloadError({ reason: 'Credential type was not advertised' })
+  if (request.methodDetails.splits?.length && type !== 'permit2') throw new Errors.InvalidPayloadError({ reason: 'Splits require Permit2' })
   transfers(request)
 }
 export function assertChallengeActive(challenge: Pick<Challenge, 'expires'>, now = Date.now()): void {
   if (challenge.expires !== undefined) {
     const expires = Date.parse(challenge.expires)
-    if (!Number.isFinite(expires) || expires <= now) throw new Error('Challenge expired or expiry is invalid.')
+    if (!Number.isFinite(expires)) throw new Error('Challenge expiry is invalid.')
+    if (expires <= now) throw new Errors.PaymentExpiredError({ expires: challenge.expires })
   }
 }
 export function permitTypedData(challenge: Challenge, payload: Permit2Payload): P.TypedData {
@@ -112,24 +113,30 @@ export async function validatePayload(p: {
   if (payload.type !== 'hash' && !payer) throw new Error('Payment signer is required.')
   if (payload.type === 'permit2') {
     const expected = transfers(request)
-    if (BigInt(payload.permit.deadline) <= now) throw new Error('Permit expired.')
+    if (BigInt(payload.permit.deadline) <= now) throw new Errors.PaymentExpiredError()
     if (challenge.expires && BigInt(payload.permit.deadline) > BigInt(Math.floor(Date.parse(challenge.expires) / 1000))) throw new Error('Permit outlives challenge.')
     if (payload.witness.challengeHash !== P.challengeHash(challenge) || payload.witness.externalId !== (request.externalId ?? '')) throw new Error('Permit witness mismatch.')
     if (payload.permit.permitted.length !== expected.length || payload.transferDetails.length !== expected.length) throw new Error('Permit transfer count mismatch.')
+    let underpaid = false
     expected.forEach((transfer, i) => {
       const permission = payload.permit.permitted[i]!
       const detail = payload.transferDetails[i]!
+      const requested = BigInt(detail.requestedAmount)
       if (!P.isSameAddress(permission.token, request.currency) || !P.isSameAddress(detail.to, transfer.to) ||
-          detail.requestedAmount !== transfer.amount || BigInt(permission.amount) < BigInt(transfer.amount)) throw new Error('Permit transfer mismatch.')
+          requested > BigInt(transfer.amount) || BigInt(permission.amount) < requested) throw new Error('Permit transfer mismatch.')
+      if (requested < BigInt(transfer.amount)) underpaid = true
     })
     if (!P.isSameAddress(await P.recoverSigner(permitTypedData(challenge, payload), payload.signature), payer!)) throw new Error('Permit signer mismatch.')
+    if (underpaid) throw new Errors.PaymentInsufficientError()
   } else if (payload.type === 'authorization') {
     if (!p.authorizationDomain) throw new Error('Token has not been configured for EIP-3009.')
-    if (!P.isSameAddress(payload.from, payer!) || !P.isSameAddress(payload.to, request.recipient) || payload.value !== request.amount ||
+    if (!P.isSameAddress(payload.from, payer!) || !P.isSameAddress(payload.to, request.recipient) || BigInt(payload.value) > BigInt(request.amount) ||
         payload.nonce !== P.challengeHash(challenge)) throw new Error('Authorization terms mismatch.')
-    if (BigInt(payload.validAfter) >= now || BigInt(payload.validBefore) <= now) throw new Error('Authorization outside validity window.')
+    if (BigInt(payload.validBefore) <= now) throw new Errors.PaymentExpiredError()
+    if (BigInt(payload.validAfter) >= now) throw new Error('Authorization outside validity window.')
     if (!P.isSameAddress(await P.recoverSigner(P.transferAuthorizationTypedData({ chainId: request.methodDetails.chainId,
       token: request.currency, domain: p.authorizationDomain, authorization: payload }), payload.signature), payer!)) throw new Error('Authorization signer mismatch.')
+    if (BigInt(payload.value) < BigInt(request.amount)) throw new Errors.PaymentInsufficientError()
   }
 }
 

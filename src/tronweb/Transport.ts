@@ -1,7 +1,7 @@
 import { decodeFunctionData, encodeFunctionData, hexToString, parseAbi, type Address, type Hex } from 'viem'
 import { tokenAbi } from './Token.js'
 import { decodeSignedTransaction, encodeSignedTransaction } from './Transaction.js'
-import type { TronWeb } from 'tronweb'
+import type { TronWeb, Types } from 'tronweb'
 import { Errors } from 'mppx'
 import { ContractCallRevertedError, InvalidRequestError, TransactionRevertedError, TransactionNotSubmittedError, TransactionOutcomeUnknownError } from '../protocol/Errors.js'
 import * as P from '../protocol/Primitives.js'
@@ -34,6 +34,17 @@ export type TronTransport = {
 }
 export type ConfirmationOptions = { solidified?: boolean; minConfirmations?: number; timeoutMs?: number; pollIntervalMs?: number }
 
+// TronWeb errors can retain request headers, signed bodies and nested Axios
+// configuration. Never attach the original error to an SDK error or its cause.
+async function nodeCall<T>(operation: string, call: () => T | Promise<T>): Promise<T> {
+  try { return await call() }
+  catch (error) {
+    const status = error && typeof error === 'object' && 'status' in error ? error.status : undefined
+    const detail = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status < 600 ? ` (HTTP ${status})` : ''
+    throw new Error(`TRON ${operation} failed${detail}.`)
+  }
+}
+
 /** Bind one transport to one node. chainId is trusted configuration, not a remote challenge value. */
 export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: number; feeLimit?: number }): TronTransport {
   const feeLimit = options.feeLimit ?? 100_000_000
@@ -42,13 +53,13 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
   const owner = payer ? P.normalizeAddress(payer) : undefined
   const build = async (to: Address, data: Hex, from = owner) => {
     if (!from) throw new Error('A transaction account is required.')
-    const built = await tronWeb.transactionBuilder.triggerSmartContract(P.toBase58Address(to), '',
-      { input: data.slice(2), feeLimit }, [], P.toBase58Address(from))
+    const built = await nodeCall('transaction construction', () => tronWeb.transactionBuilder.triggerSmartContract(P.toBase58Address(to), '',
+      { input: data.slice(2), feeLimit }, [], P.toBase58Address(from)))
     if (!built.result?.result || !built.transaction) throw new Error('Transaction construction failed.')
     return built.transaction
   }
   const permissions = async (address: Address, signers: Address[], permissionId?: number) => {
-    const account = await tronWeb.trx.getAccount(P.toBase58Address(address))
+    const account = await nodeCall('account lookup', () => tronWeb.trx.getAccount(P.toBase58Address(address)))
     if (!account.address || !P.isSameAddress(account.address, address)) throw new Errors.VerificationFailedError({ reason: 'Payer account is not activated.' })
     const ownerPermission = account.owner_permission ?? { id: 0, threshold: 1, keys: [{ address, weight: 1 }] }
     const active = account.active_permission ?? []
@@ -72,14 +83,14 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
     // TronWeb's builder throws on result.message and discards constant_result,
     // including Solidity custom-error data. Preserve the raw node response.
     const node = solidified ? tronWeb.solidityNode : tronWeb.fullNode
-    const result = await node.request<{
+    const result = await nodeCall('contract query', () => node.request<{
       result?: { result?: boolean; code?: string; message?: string };
       energy_used?: number; constant_result?: string[]
       transaction?: { ret?: { ret?: string; contractRet?: string }[] }
     }>(solidified ? 'walletsolidity/triggerconstantcontract' : 'wallet/triggerconstantcontract', {
       owner_address: `41${(from ?? P.zeroAddress).slice(2)}`, contract_address: `41${to.slice(2)}`,
       data: data.slice(2), call_value: 0,
-    }, 'post')
+    }, 'post'))
     let message = result.result?.message ?? ''
     if (/^(?:[0-9a-fA-F]{2})+$/.test(message)) message = hexToString(`0x${message}`)
     const executions = result.transaction?.ret ?? []
@@ -111,22 +122,34 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
     const balanceData = encodeFunctionData({ abi: tokenAbi, functionName: 'balanceOf', args: [from] })
     const balance = await constantCall(to, balanceData, from)
     if (BigInt(balance) < transfer.args[1]) throw new Errors.VerificationFailedError({ reason: 'Insufficient token balance.' })
-    const price = (await tronWeb.trx.getChainParameters()).find(p => p.key === 'getEnergyFee')?.value
+    const price = (await nodeCall('chain parameter lookup', () => tronWeb.trx.getChainParameters())).find(p => p.key === 'getEnergyFee')?.value
     if (!Number.isSafeInteger(energy) || energy! < 0 || !Number.isSafeInteger(price) || price! <= 0) throw new Errors.InternalPaymentError()
     if (BigInt(limit) < BigInt(energy!) * BigInt(price!)) throw new Errors.VerificationFailedError({ reason: 'Transaction fee_limit does not cover simulated Energy.' })
   }
   async function checkFunctions(address: Address, signatures: readonly string[]) {
-    const contract = await tronWeb.trx.getContract(P.toBase58Address(address))
+    const contract = await nodeCall('contract lookup', () => tronWeb.trx.getContract(P.toBase58Address(address)))
     if (!contract.bytecode || !contract.contract_address || !P.isSameAddress(contract.contract_address, address)) throw new Error('Contract is not deployed at the configured address.')
     const entries: { name?: string; inputs?: { type: string }[] }[] = contract.abi?.entrys ?? []
     const deployed = new Set(entries.map(entry => `${entry.name}(${(entry.inputs ?? []).map(i => i.type).join(',')})`))
     if (signatures.some(signature => !deployed.has(signature))) throw new Error('Contract ABI does not advertise the configured payment functions.')
   }
+  async function broadcastSigned(tx: Types.SignedTransaction, hash: Hex) {
+    let result
+    try { result = await nodeCall('broadcast', () => tronWeb.trx.sendRawTransaction(tx)) }
+    catch (cause) { throw new TransactionOutcomeUnknownError(hash, cause) }
+    if (!result.result) {
+      if (result.code === 'DUP_TRANSACTION_ERROR') throw new TransactionOutcomeUnknownError(hash)
+      throw new TransactionNotSubmittedError()
+    }
+    return hash
+  }
   return {
     chainId: options.chainId, ...(payer ? { payer } : {}),
     async canPayFees() {
       if (!payer) return false
-      const [balance, resources, prices] = await Promise.all([tronWeb.trx.getBalance(payer), tronWeb.trx.getAccountResources(payer), tronWeb.trx.getChainParameters()])
+      const [balance, resources, prices] = await nodeCall('resource lookup', () => Promise.all([
+        tronWeb.trx.getBalance(payer), tronWeb.trx.getAccountResources(payer), tronWeb.trx.getChainParameters(),
+      ]))
       const price = (key: string) => {
         const value = prices.find(p => p.key === key)?.value
         if (!Number.isSafeInteger(value) || value! <= 0) throw new Error('Missing network resource price.')
@@ -140,7 +163,7 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
       return BigInt(balance) >= bandwidthCost + (energyValue < BigInt(feeLimit) ? BigInt(feeLimit) - energyValue : 0n)
     },
     async checkNetwork() {
-      const genesis = await tronWeb.trx.getBlockByNumber(0)
+      const genesis = await nodeCall('genesis lookup', () => tronWeb.trx.getBlockByNumber(0))
       if (!/^[0-9a-fA-F]{64}$/.test(genesis.blockID) || Number.parseInt(genesis.blockID.slice(-8), 16) !== options.chainId) throw new Error('TRON endpoint chain ID mismatch.')
     },
     checkFunctions,
@@ -153,7 +176,7 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
     checkSigner: address => permissions(address, [address]),
     signTypedData: async data => {
       const types = Object.fromEntries(Object.entries(data.types).map(([name, fields]) => [name, [...fields]]))
-      const signature = await tronWeb.trx.signTypedData(data.domain, types, data.message)
+      const signature = await nodeCall('typed data signing', () => tronWeb.trx.signTypedData(data.domain, types, data.message))
       return P.SignatureSchema.parse(signature.startsWith('0x') ? signature : `0x${signature}`)
     },
     call: constantCall,
@@ -165,18 +188,12 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
       let hash: Hex
       try {
         if (from && owner && !P.isSameAddress(from, owner)) throw new InvalidRequestError('Configured sender mismatch.')
-        signed = await tronWeb.trx.sign(await build(to, data, from))
+        const tx = await build(to, data, from)
+        signed = await nodeCall('transaction signing', () => tronWeb.trx.sign(tx))
         hash = P.Bytes32Schema.parse(`0x${signed.txID}`)
         await onPrepared?.(hash)
       } catch (cause) { throw new TransactionNotSubmittedError(cause) }
-      let result
-      try { result = await tronWeb.trx.sendRawTransaction(signed) }
-      catch (cause) { throw new TransactionOutcomeUnknownError(hash, cause) }
-      if (!result.result) {
-        if (result.code === 'DUP_TRANSACTION_ERROR') throw new TransactionOutcomeUnknownError(hash)
-        throw new TransactionNotSubmittedError(result)
-      }
-      return hash
+      return broadcastSigned(signed, hash)
     },
     async signTransaction(to, data, expires) {
       const tx = await build(to, data)
@@ -189,15 +206,15 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
         tx.txID = utils.transaction.txPbToTxID(proto).replace(/^0x/, '')
       }
       if (owner && data.startsWith('0xa9059cbb')) await checkTransfer(to, data, owner, tx.raw_data.fee_limit ?? 0)
-      return encodeSignedTransaction(await tronWeb.trx.sign(tx))
+      return encodeSignedTransaction(await nodeCall('transaction signing', () => tronWeb.trx.sign(tx)))
     },
     async checkReferenceBlock(envelope) {
       const { raw_data: raw } = await decodeSignedTransaction(envelope)
       if (!/^[0-9a-f]{4}$/i.test(raw.ref_block_bytes) || !/^[0-9a-f]{16}$/i.test(raw.ref_block_hash)) throw new Errors.VerificationFailedError({ reason: 'Invalid TRON reference block.' })
-      const head = (await tronWeb.trx.getCurrentBlock()).block_header.raw_data.number
+      const head = (await nodeCall('head lookup', () => tronWeb.trx.getCurrentBlock())).block_header.raw_data.number
       const height = head - ((head - Number.parseInt(raw.ref_block_bytes, 16)) & 0xffff)
       if (height < 0) throw new Errors.VerificationFailedError({ reason: 'Invalid TRON reference block height.' })
-      const reference = await tronWeb.trx.getBlockByNumber(height)
+      const reference = await nodeCall('reference block lookup', () => tronWeb.trx.getBlockByNumber(height))
       if (reference.blockID.slice(16, 32).toLowerCase() !== raw.ref_block_hash.toLowerCase()) throw new Errors.VerificationFailedError({ reason: 'Transaction reference block belongs to another chain or fork.' })
     },
     async inspectTransaction(envelope, expectedPayer) {
@@ -207,8 +224,9 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
       const from = P.normalizeAddress(value.owner_address)
       if (expectedPayer && !P.isSameAddress(from, expectedPayer)) throw new Errors.VerificationFailedError({ reason: 'Transaction signer mismatch.' })
       if (BigInt(value.call_value ?? 0) !== 0n || BigInt(value.call_token_value ?? 0) !== 0n ||
-          !Number.isSafeInteger(tx.raw_data.expiration) || tx.raw_data.expiration <= Date.now() ||
-          !Number.isSafeInteger(tx.raw_data.fee_limit) || tx.raw_data.fee_limit! <= 0) throw new Errors.VerificationFailedError({ reason: 'Invalid or expired token transfer transaction.' })
+          !Number.isSafeInteger(tx.raw_data.expiration) ||
+          !Number.isSafeInteger(tx.raw_data.fee_limit) || tx.raw_data.fee_limit! <= 0) throw new Errors.VerificationFailedError({ reason: 'Invalid token transfer transaction.' })
+      if (tx.raw_data.expiration <= Date.now()) throw new Errors.PaymentExpiredError()
       let recovered: string | string[]
       try { recovered = tronWeb.trx.ecRecover(tx) }
       catch { throw new Errors.VerificationFailedError({ reason: 'Invalid TRON transaction signatures.' }) }
@@ -218,19 +236,14 @@ export function createTronWebTransport(tronWeb: TronWeb, options: { chainId: num
     async broadcast(envelope) {
       const tx = await decodeSignedTransaction(envelope)
       const hash = P.TransactionIdSchema.parse(tx.txID)
-      let result
-      try { result = await tronWeb.trx.sendRawTransaction(tx) }
-      catch (cause) { throw new TransactionOutcomeUnknownError(hash, cause) }
-      if (!result.result) {
-        if (result.code === 'DUP_TRANSACTION_ERROR') throw new TransactionOutcomeUnknownError(hash)
-        throw new TransactionNotSubmittedError(result)
-      }
-      return hash
+      return broadcastSigned(tx, hash)
     },
     async info(hash, solidified) {
-      return (solidified ? await tronWeb.trx.getTransactionInfo(hash.slice(2)) : await tronWeb.trx.getUnconfirmedTransactionInfo(hash.slice(2))) as TransactionReceipt
+      return nodeCall('transaction lookup', () => solidified
+        ? tronWeb.trx.getTransactionInfo(hash.slice(2))
+        : tronWeb.trx.getUnconfirmedTransactionInfo(hash.slice(2)))
     },
-    async blockNumber() { return (await tronWeb.trx.getCurrentBlock()).block_header.raw_data.number },
+    async blockNumber() { return (await nodeCall('head lookup', () => tronWeb.trx.getCurrentBlock())).block_header.raw_data.number },
   }
 }
 

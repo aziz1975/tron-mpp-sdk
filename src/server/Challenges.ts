@@ -1,3 +1,4 @@
+import { base64urlnopad } from '@scure/base'
 import { Constants, Credential, Errors, z, type Challenge, type Store } from 'mppx'
 import { Transport } from 'mppx/server'
 import { keccak256, toBytes } from 'viem'
@@ -36,9 +37,26 @@ const { authorization, paymentAuthorization } = Constants.Headers
 const credentialHeaders = [authorization, paymentAuthorization]
 class CredentialHeaderError extends InvalidRequestError {}
 
+export function decodeCredential(value: string) {
+  // mppx accepts padded and standard Base64. Enforce the wire grammar before
+  // delegating challenge decoding and opaque compatibility to mppx.
+  const token = value.length <= 64 * 1024 && /^Payment +([A-Za-z0-9_-]+)$/i.exec(value)?.[1]
+  if (!token) throw new Errors.MalformedCredentialError()
+  let credential
+  try {
+    base64urlnopad.decode(token)
+    credential = Credential.deserialize(value)
+  } catch {
+    throw new Errors.MalformedCredentialError()
+  }
+  const { payload } = credential
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Errors.MalformedCredentialError()
+  return credential
+}
+
 // Check the actual field against the echo here. Once mppx builds the route
 // challenge, bindCredential checks the echo against the server's selection.
-function getCredential(request: Request) {
+export function getCredential(request: Request) {
   let payment: { field: string; value: string } | undefined
   for (const field of credentialHeaders) {
     const value = request.headers.get(field)
@@ -53,7 +71,7 @@ function getCredential(request: Request) {
     }
   }
   if (!payment) return null
-  const credential = Credential.deserialize(payment.value)
+  const credential = decodeCredential(payment.value)
   const expected = payment.field === paymentAuthorization ? paymentAuthorization : undefined
   return credential.challenge.header === expected ? credential : null
 }
@@ -89,7 +107,6 @@ export function challengeTransport(store: Store.AtomicStore, limit = defaultLimi
       if (!await remember(store, options.challenge, limit)) return Response.json({ error: 'Challenge capacity reached; retry later.' }, { status: 503 })
       let error = options.error
       if (options.challenge.intent === 'charge') {
-        if (error instanceof Errors.InvalidPayloadError) error = new Errors.MalformedCredentialError({ reason: 'Malformed payment credential' })
         if (error instanceof Errors.VerificationFailedError && error.status !== 402) error = new Errors.VerificationFailedError({ reason: error.message })
       } else if (error instanceof Errors.InvalidPayloadError || error instanceof Errors.MalformedCredentialError) error = new InvalidRequestError('Malformed payment credential.', error)
       if (error instanceof Errors.InvalidChallengeError && options.challenge.intent === 'session') error = new SessionError('challenge-not-found', 402, 'Challenge unknown or expired.')

@@ -35,6 +35,8 @@ export function charge(parameters: ChargeParameters) {
     async createCredential({ challenge }) {
       credentialHeader(challenge.header)
       C.assertChallengeActive(challenge)
+      // The request schema intentionally ignores unknown extension fields.
+      if (Object.hasOwn(challenge.request, 'expires')) throw new Error('Charge request must not contain expires.')
       const request = C.RequestSchema.parse(challenge.request)
       const { adapter } = parameters
       await adapter.checkNetwork?.()

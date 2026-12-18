@@ -402,6 +402,12 @@ describe('TRON settlement adapters', () => {
     const tampered = JSON.parse(JSON.stringify(signed))
     tampered.raw_data.contract[0].parameter.value.data = `${data.slice(2, -1)}1`
     await expect(encodeSignedTransaction(tampered)).rejects.toThrow(/mismatch/)
+    const expired = { ...unsigned, raw_data: { ...unsigned.raw_data, expiration: Date.now() - 1000 } }
+    const expiredProto = utils.transaction.txJsonToPb(expired)
+    const expiredTx = { ...expired, raw_data_hex: utils.transaction.txPbToRawDataHex(expiredProto), txID: utils.transaction.txPbToTxID(expiredProto).replace(/^0x/, '') }
+    const expiredSigned = await wallet.trx.sign(expiredTx as unknown as TronTypes.Transaction)
+    await expect(transport.inspectTransaction(await encodeSignedTransaction(expiredSigned), account.address))
+      .rejects.toMatchObject({ status: 402, type: 'https://paymentauth.org/problems/payment-expired' })
     const withNativeValue = {
       ...unsigned,
       raw_data: { ...unsigned.raw_data, contract: unsigned.raw_data.contract.map(c => ({ ...c,
@@ -411,7 +417,7 @@ describe('TRON settlement adapters', () => {
     const nativeProtobuf = utils.transaction.txJsonToPb(withNativeValue)
     const nativeTx = { ...withNativeValue, raw_data_hex: utils.transaction.txPbToRawDataHex(nativeProtobuf), txID: utils.transaction.txPbToTxID(nativeProtobuf).replace(/^0x/, '') }
     const signedNative = await wallet.trx.sign(nativeTx as unknown as TronTypes.Transaction)
-    await expect(transport.inspectTransaction(await encodeSignedTransaction(signedNative), account.address)).rejects.toThrow(/Invalid or expired token transfer/)
+    await expect(transport.inspectTransaction(await encodeSignedTransaction(signedNative), account.address)).rejects.toThrow(/Invalid token transfer/)
   })
   it('rejects a successful native-transfer receipt without a matching TRC-20 event', async () => {
     const t = transport()

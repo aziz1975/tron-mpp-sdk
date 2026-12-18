@@ -128,6 +128,49 @@ uses `Authorization`, authenticate the caller first and configure the server wit
 that parameter, send the payment in `Authorization`. The client skips unsupported
 fields. The server rejects multiple Payment credentials with HTTP 400.
 
+The SDK requires a `Payment` credential encoded as unpadded base64url. This
+applies to both credential headers and to strings passed to the server's
+standalone validation and broadcast functions. Use the SDK's server entry
+point for these checks.
+
+### Rotating the challenge secret
+
+For HTTP charges and sessions, pass the current secret first and any previous
+verification secrets after it. Each secret must be at least 32 bytes.
+
+```ts
+const payment = Mppx.create({
+  methods: [chargeMethod],
+  secretKey: [currentSecret, previousSecret],
+})
+```
+
+Keep the realm, route terms and shared atomic store stable during rotation.
+All instances must recognize both secrets before any instance starts issuing
+challenges with the new one. For a rolling deployment, first deploy
+`[previousSecret, currentSecret]` everywhere, then switch the order. After the
+last challenge issued with the previous secret expires, remove that secret.
+Passing a single string continues to work. Replacing it immediately invalidates
+outstanding challenges signed with the old secret.
+
+### Client redirects and node errors
+
+The HTTP client preserves caller headers on same-origin redirects. Across
+origins, `fetch` and `prepareRequest` strip caller headers except `Accept`,
+`Accept-Language`, `Content-Type`, `Content-Language` and `Accept-Payment`.
+This includes custom authentication headers such as `X-API-Key`. Automatic
+payment retries stay on the original origin. With `prepareRequest`, inspect
+the destination before calling `payment.pay()`. A custom fetch implementation
+must honor `redirect: 'manual'`. When the runtime hides redirect destinations
+behind opaque responses, use the final URL directly.
+
+The built-in TronWeb transport reports the operation and HTTP status when
+available. It discards raw node errors that may contain API keys or signed
+request bodies. Continue to protect credentials, receipts and any application
+or custom adapter logs.
+
+### Receipt delivery
+
 For Fetch handlers, wrap successful content with `result.withReceipt(response)`.
 If policy denies delivery after settlement, return 403 directly without a Payment
 challenge or receipt. The SDK's `Mppx.toNodeListener` defers the receipt until
@@ -163,7 +206,9 @@ Charge clients require a local `recipients` allowlist. It must include the prima
 recipient and every expected split recipient; addresses are compared by account
 value across supported encodings. Unlisted recipients are rejected before signing
 or broadcasting. Expired or invalid challenge expiry timestamps are also rejected
-before payment, including when calling `createCredential` directly.
+before payment, including when calling `createCredential` directly. Only the
+challenge's top-level `expires` parameter sets the deadline. The client rejects
+a duplicate `request.expires` even when both timestamps match.
 
 Client selection follows the server's preference order, intersected with wallet
 capabilities and optional local `credentialTypes`. The user must approve the
@@ -187,9 +232,19 @@ The built-in TronWeb transport checks VM execution during charge simulation and 
 
 Server-broadcast charge adapters must implement `prepare(challenge, payload, payer)`. It signs or inspects the transaction and returns its hash and a `broadcast()` function. The server reserves the challenge and proof and saves the transaction ID before invoking that function. Supply an atomic server store explicitly. Configure a shared, durable client `paymentStore` for every credential type. Use a stable merchant `externalId` or supply `orderId(challenge)` to identify the same purchase across challenges. Without either, protection is scoped to the challenge. Signed credentials are reused on an exact retry. A replacement challenge for the same order yields an unknown outcome until the application establishes that the previous credential cannot settle and returns true from `confirmUnpaid`. A timeout alone is insufficient.
 
-Charge credential rejections return HTTP 402, a fresh `WWW-Authenticate: Payment`
-challenge, and the standard `malformed-credential`, `invalid-challenge`, or
-`verification-failed` problem type. Replays are rejected with 402 and never grant
+Charge credential rejections return HTTP 402 with a fresh `WWW-Authenticate: Payment`
+challenge and a Problem Details body. The following suffixes identify the cause.
+
+| Problem type | Cause |
+| --- | --- |
+| `malformed-credential` | Invalid encoding, JSON or outer credential structure |
+| `invalid-payload` | Invalid method fields, unknown or unadvertised type, or a non-Permit2 split payment |
+| `invalid-challenge` | Unknown or altered challenge, or a mismatch with the route |
+| `payment-insufficient` | An otherwise valid signed transfer requests less than the required amount |
+| `payment-expired` | Expired challenge, transaction, Permit2 deadline or token authorization |
+| `verification-failed` | Invalid proof, overpayment, other transfer mismatch or failed execution |
+
+Replays are rejected with 402 and never grant
 access twice. No payment receipt is attached to an error. Infrastructure failures
 and unresolved submissions retain 500/503 responses so a pending payment is not
 treated as an unpaid charge.

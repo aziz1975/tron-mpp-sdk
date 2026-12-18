@@ -202,6 +202,8 @@ const response = await fetch('https://merchant.example/article')
 
 The client handles the 402 challenge and sends the payment credential. Your app configures spending policy and uses the returned content. Each new successful charge payment spends tokens again.
 
+For HTTP deployments, see [rotating the challenge secret](docs/PROTOCOL.md#rotating-the-challenge-secret) and [client redirects and node errors](docs/PROTOCOL.md#client-redirects-and-node-errors). During rotation, pass `secretKey: [currentSecret, previousSecret]` to the SDK server to keep unexpired challenges usable.
+
 ### Permit2 payment splits
 
 Set `methodDetails.splits` on the paid route and include every split recipient in the client's trusted recipients list. Set split amounts in token atomic units. The primary recipient receives the total charge minus the splits. See the [protocol guide](docs/PROTOCOL.md#charge-server) for the complete route configuration.

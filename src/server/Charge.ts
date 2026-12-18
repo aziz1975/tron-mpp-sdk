@@ -204,13 +204,13 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
       if (envelope) await paymentBoundary(() => checkIssuedChallenge(store, credential.challenge))
       const request = C.RequestSchema.parse(credential.challenge.request)
       const parsedPayload = C.PayloadSchema.safeParse(credential.payload)
-      if (!parsedPayload.success) throw new Errors.MalformedCredentialError({ reason: 'Malformed payment payload' })
+      if (!parsedPayload.success) throw new Errors.InvalidPayloadError({ reason: 'Malformed payment payload' })
       const payload = parsedPayload.data
       const challenge = { ...credential.challenge, request }
       const key = journalKey(challenge.id)
       assertTerms(request)
       C.assertType(request, payload.type)
-      if (!credentialTypes.includes(payload.type)) throw new Error('Unconfigured credential type.')
+      if (!credentialTypes.includes(payload.type)) throw new Errors.InvalidPayloadError({ reason: 'Unconfigured credential type' })
       if (payload.type === 'permit2' && (!parameters.permit2 || !request.methodDetails.permit2Address || !request.methodDetails.spender ||
           !P.isSameAddress(request.methodDetails.permit2Address, P.permit2Address(adapter.chainId, parameters.permit2.address)) || !P.isSameAddress(request.methodDetails.spender, parameters.permit2.spender))) throw new Error('Untrusted Permit2 contract or spender.')
       await paymentBoundary(() => ready)
@@ -302,7 +302,7 @@ export function charge(parameters: ChargeParameters): ChargeMethod {
           }
           if (challenge.expires && Date.parse(challenge.expires) <= Date.now()) {
             await release(key, journal)
-            throw rejected('Challenge expired.')
+            throw new Errors.PaymentExpiredError({ expires: challenge.expires })
           }
           try { await markSubmitted(key, journal) }
           catch (cause) { throw new TransactionOutcomeUnknownError(knownHash, cause) }

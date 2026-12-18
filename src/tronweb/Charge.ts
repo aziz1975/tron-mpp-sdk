@@ -31,8 +31,16 @@ export function createChargeAdapter(transport: TronTransport, options: Confirmat
   const inspect = async (request: C.Request, envelope: string, payer: Address) => {
     const tx = await transport.inspectTransaction(envelope, payer)
     const expectedData = encodeFunctionData({ abi: tokenAbi, functionName: 'transfer', args: [request.recipient, BigInt(request.amount)] })
-    if (!P.isSameAddress(tx.to, request.currency) || tx.data.toLowerCase() !== expectedData.toLowerCase()) throw new Errors.VerificationFailedError({ reason: 'Signed transaction token, recipient or amount mismatch.' })
-    return tx
+    // Only the final uint256 may differ for a short payment. Keep the exact
+    // selector, padded recipient and length checks (including trailing bytes).
+    const data = tx.data.toLowerCase()
+    if (P.isSameAddress(tx.to, request.currency) && data.length === expectedData.length &&
+        data.slice(0, -64) === expectedData.slice(0, -64) && /^[0-9a-f]{64}$/.test(data.slice(-64))) {
+      const amount = BigInt(`0x${data.slice(-64)}`)
+      if (amount < BigInt(request.amount)) throw new Errors.PaymentInsufficientError()
+      if (amount === BigInt(request.amount)) return tx
+    }
+    throw new Errors.VerificationFailedError({ reason: 'Signed transaction token, recipient or amount mismatch.' })
   }
   return {
     chainId: transport.chainId, ...(transport.payer ? { payer: transport.payer, relayer: transport.payer } : {}),
